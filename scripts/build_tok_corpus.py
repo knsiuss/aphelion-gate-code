@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Stream-sample diverse domain text into one flat corpus file for 32k BPE training."""
+"""Stream-sample English web, code/schema, and tool-decision text for 32k BPE training."""
 
 import argparse
 import json
@@ -8,9 +8,29 @@ from typing import TextIO
 
 from datasets import load_dataset
 
-# stack-edu publishes one config per language and has no `Json` config; JSON
-# exposure comes from TypeScript/SQL/Shell plus the tool-call sources below.
-CODE_CONFIGS = ("Python", "TypeScript", "SQL", "Shell")
+# stack-edu publishes one config per language and has no `Json` config, so the
+# schema slot comes from a real JSON-Schema corpus instead.
+CODE_SOURCES = (
+    ("HuggingFaceTB/stack-edu", "Python", "train", "CODE_PY"),
+    ("HuggingFaceTB/stack-edu", "TypeScript", "train", "CODE_TS"),
+    (
+        "Emulated-Inc/json-schema-instances-training-pool",
+        None,
+        "train",
+        "CODE_JSON_SCHEMA",
+    ),
+)
+
+TOOL_SOURCES = (
+    ("Team-ACE/ToolACE", None, "train", "TOOL_TOOLACE"),
+    ("nvidia/When2Call", "test", "mcq", "TOOL_WHEN2CALL_MCQ"),
+    ("nvidia/When2Call", "test", "llm_judge", "TOOL_WHEN2CALL_JUDGE"),
+)
+
+# Auto-approved gating: usable only after the account accepts the terms.
+GATED_TOOL_SOURCES = (
+    ("Salesforce/xlam-function-calling-60k", None, "train", "TOOL_XLAM"),
+)
 
 
 def extract_text(row: dict) -> str:
@@ -89,7 +109,7 @@ def take_or_warn(
 ) -> int:
     """Run `stream_take`, downgrading a dead source to a warning.
 
-    A renamed, gated, or offline dataset should not throw away the samples the
+    A gated, renamed, or offline dataset should not throw away the samples the
     earlier sources already streamed into the same file.
     """
     try:
@@ -101,13 +121,19 @@ def take_or_warn(
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="Stream-sample diverse domain texts for 32k tokenizer training",
+        description="Stream-sample English + code/schema + tool corpus for 32k tokenizer",
     )
     parser.add_argument("--out", required=True, type=Path, help="Output corpus .txt file")
-    parser.add_argument("--web-limit", type=int, default=15000)
-    parser.add_argument("--id-limit", type=int, default=8000)
-    parser.add_argument("--code-limit", type=int, default=10000)
-    parser.add_argument("--tool-limit", type=int, default=8000)
+    parser.add_argument(
+        "--web-limit", type=int, default=20000,
+        help="English web samples (fineweb-edu full, dclm half again)",
+    )
+    parser.add_argument(
+        "--id-limit", type=int, default=0,
+        help="Non-English/Indonesian samples (0 keeps the corpus English-focused)",
+    )
+    parser.add_argument("--code-limit", type=int, default=12000, help="Code & JSON/schema samples")
+    parser.add_argument("--tool-limit", type=int, default=12000, help="Tool-calling & decision samples")
     parser.add_argument(
         "--include-gated",
         action="store_true",
@@ -121,11 +147,11 @@ def main() -> None:
         if args.web_limit > 0:
             total += take_or_warn(
                 "HuggingFaceFW/fineweb-edu", "sample-10BT", "train",
-                args.web_limit, out_f, "WEB_EDU",
+                args.web_limit, out_f, "WEB_EDU_EN",
             )
             total += take_or_warn(
                 "mlfoundations/dclm-baseline-1.0", None, "train",
-                args.web_limit // 2, out_f, "WEB_CONV",
+                args.web_limit // 2, out_f, "WEB_CONV_EN",
             )
 
         if args.id_limit > 0:
@@ -135,31 +161,27 @@ def main() -> None:
             )
 
         if args.code_limit > 0:
-            for index, config in enumerate(CODE_CONFIGS):
+            for index, (name, config, split, tag) in enumerate(CODE_SOURCES):
                 total += take_or_warn(
-                    "HuggingFaceTB/stack-edu", config, "train",
-                    share_limit(args.code_limit, index, len(CODE_CONFIGS)),
-                    out_f, f"CODE_{config.upper()}",
+                    name, config, split,
+                    share_limit(args.code_limit, index, len(CODE_SOURCES)),
+                    out_f, tag,
                 )
 
         if args.tool_limit > 0:
-            total += take_or_warn(
-                "Team-ACE/ToolACE", None, "train",
-                args.tool_limit // 2, out_f, "TOOL_TOOLACE",
+            # When2Call `test` splits are benchmark data: drop these tagged
+            # blocks before eval, or rely on 10-gram decontamination.
+            tool_sources = (
+                [*GATED_TOOL_SOURCES, *TOOL_SOURCES]
+                if args.include_gated
+                else list(TOOL_SOURCES)
             )
-            total += take_or_warn(
-                "nvidia/When2Call", None, "train_sft",
-                args.tool_limit // 2, out_f, "TOOL_WHEN2CALL",
-            )
-
-        if args.include_gated:
-            # Auto-approved gating: the account must have accepted the terms.
-            # Salesforce/APIGen-MT-5k stays out even here; its licence bars
-            # use by OpenAI competitors.
-            total += take_or_warn(
-                "Salesforce/xlam-function-calling-60k", None, "train",
-                args.tool_limit // 2, out_f, "TOOL_XLAM",
-            )
+            for index, (name, config, split, tag) in enumerate(tool_sources):
+                total += take_or_warn(
+                    name, config, split,
+                    share_limit(args.tool_limit, index, len(tool_sources)),
+                    out_f, tag,
+                )
 
     print(f"[Corpus] Done. Total samples written: {total} -> {args.out}")
 
