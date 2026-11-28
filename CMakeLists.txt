@@ -52,3 +52,7 @@ target_link_libraries(test_dataloader PRIVATE aphelion_core)
 
 add_executable(aphelion_train src/train.cu)
 target_link_libraries(aphelion_train PRIVATE aphelion_core)
+
+
+add_executable(aphelion_generate src/generate.cu)
+target_link_libraries(aphelion_generate PRIVATE aphelion_core)

@@ -221,6 +221,21 @@ void v0_forward_loss(const BlasContext& blas, const V0Config& cfg,
                                 bt, cfg.d_model, cfg.vocab_size, chunk_rows, stream);
     CUDA_CHECK(cudaMemcpyAsync(host_loss, s.loss_val, sizeof(float), cudaMemcpyDeviceToHost, stream));
 }
+void v0_forward_logits(const BlasContext& blas, const V0Config& cfg,
+                       const V0Weights& w, V0Scratch& s,
+                       const int32_t* input_tokens, int64_t T,
+                       float* host_logits, cudaStream_t stream) {
+    int64_t D = cfg.d_model;
+    run_forward_layers(blas, cfg, w, s, input_tokens, 1, T, stream);
+    rmsnorm_forward(s.norm_out, s.rstd_ln, s.x_cur, w.final_norm, T, D, cfg.rms_eps, stream);
+    const scalar_t* last_h = s.norm_out + (T - 1) * D;
+    gemm_forward(blas, s.ce_logits, last_h, w.tok_emb, 1, cfg.vocab_size, D, stream);
+    CUDA_CHECK(cudaMemcpyAsync(host_logits, s.ce_logits,
+                               static_cast<size_t>(cfg.vocab_size) * sizeof(float),
+                               cudaMemcpyDeviceToHost, stream));
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+}
+
 
 void v0_forward_backward(const BlasContext& blas, const V0Config& cfg,
                          const V0Weights& w, V0Grads& g, V0Scratch& s,

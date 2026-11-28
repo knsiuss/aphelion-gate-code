@@ -117,6 +117,11 @@ void v0_forward_loss(const BlasContext& blas, const V0Config& cfg,
                      int64_t B, int64_t T, int64_t chunk_rows,
                      float* host_loss, cudaStream_t stream = nullptr);
 
+void v0_forward_logits(const BlasContext& blas, const V0Config& cfg,
+                       const V0Weights& w, V0Scratch& s,
+                       const int32_t* input_tokens, int64_t T,
+                       float* host_logits, cudaStream_t stream = nullptr);
+                        
 void v0_forward_backward(const BlasContext& blas, const V0Config& cfg,
                          const V0Weights& w, V0Grads& g, V0Scratch& s,
                          const int32_t* input_tokens, const int32_t* target_tokens,
