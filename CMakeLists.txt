@@ -23,6 +23,7 @@ add_library(aphelion_core STATIC
     src/kernels/attention.cu
     src/kernels/loss_chunked.cu
     src/kernels/adamw.cu
+    src/model/gate_v0.cu
 )
 
 target_include_directories(aphelion_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
