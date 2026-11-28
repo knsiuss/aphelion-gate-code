@@ -17,6 +17,8 @@ struct V0Config {
     int64_t vocab_size  = 32768;
     int64_t max_seq_len = 512;
     int64_t prefix_len  = 0;
+    int64_t swa_window  = 512;
+    int64_t swa_period  = 4; // 3 local SWA layers : 1 global layer
     float   rms_eps     = 1e-6f;
     float   rope_theta  = 10000.0f;
 };

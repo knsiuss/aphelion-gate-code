@@ -57,13 +57,14 @@ void rope_qknorm_backward(scalar_t* dx, float* dw, const scalar_t* dout,
 void attention_forward(scalar_t* out, float* lse, const scalar_t* q,
                        const scalar_t* k, const scalar_t* v, int64_t B, int64_t T,
                        int64_t H_q, int64_t H_kv, int64_t D, int64_t prefix_len,
-                       cudaStream_t stream = nullptr);
+                       int64_t window_size = 0, cudaStream_t stream = nullptr);
 
 void attention_backward(scalar_t* dq, scalar_t* dk, scalar_t* dv, float* delta_buf,
                         const scalar_t* dout, const scalar_t* out, const scalar_t* q,
                         const scalar_t* k, const scalar_t* v, const float* lse,
                         int64_t B, int64_t T, int64_t H_q, int64_t H_kv, int64_t D,
-                        int64_t prefix_len, cudaStream_t stream = nullptr);
+                        int64_t prefix_len, int64_t window_size = 0,
+                        cudaStream_t stream = nullptr);
 
 void chunked_ce_forward_backward(const BlasContext& ctx, float* loss_out,
                                  scalar_t* d_h, scalar_t* d_w_emb,

@@ -41,8 +41,7 @@ bool check_tensor(const char* name, const std::vector<float>& got,
 
 bool test_rmsnorm(const std::string& dir, aphelion::GpuArena& arena) {
     FILE* f = open_oracle(dir, "rmsnorm.bin");
-    int32_t magic, N, C;
-    float eps;
+    int32_t magic, N, C; float eps;
     read_exact(f, &magic, 4); read_exact(f, &N, 4); read_exact(f, &C, 4); read_exact(f, &eps, 4);
     size_t nc = static_cast<size_t>(N) * C;
     std::vector<float> h_x(nc), h_w(C), h_dy(nc), r_out(nc), r_rstd(N), r_dx(nc), r_dw(C);
@@ -67,10 +66,8 @@ bool test_rmsnorm(const std::string& dir, aphelion::GpuArena& arena) {
     CUDA_CHECK(cudaMemcpy(g_rstd.data(), d_rstd.data, d_rstd.nbytes(), cudaMemcpyDeviceToHost));
     CUDA_CHECK(cudaMemcpy(g_dx.data(), d_dx.data, d_dx.nbytes(), cudaMemcpyDeviceToHost));
     CUDA_CHECK(cudaMemcpy(g_dw.data(), d_dw.data, d_dw.nbytes(), cudaMemcpyDeviceToHost));
-    return check_tensor("rmsnorm.out", g_out, r_out, 1e-4f) &
-           check_tensor("rmsnorm.rstd", g_rstd, r_rstd, 1e-4f) &
-           check_tensor("rmsnorm.dx", g_dx, r_dx, 1e-4f) &
-           check_tensor("rmsnorm.dw", g_dw, r_dw, 1e-4f);
+    return check_tensor("rmsnorm.out", g_out, r_out, 1e-4f) & check_tensor("rmsnorm.rstd", g_rstd, r_rstd, 1e-4f) &
+           check_tensor("rmsnorm.dx", g_dx, r_dx, 1e-4f) & check_tensor("rmsnorm.dw", g_dw, r_dw, 1e-4f);
 }
 
 bool test_gemm(const std::string& dir, aphelion::GpuArena& arena) {
@@ -99,9 +96,7 @@ bool test_gemm(const std::string& dir, aphelion::GpuArena& arena) {
     CUDA_CHECK(cudaMemcpy(g_y.data(), d_y.data, d_y.nbytes(), cudaMemcpyDeviceToHost));
     CUDA_CHECK(cudaMemcpy(g_dx.data(), d_dx.data, d_dx.nbytes(), cudaMemcpyDeviceToHost));
     CUDA_CHECK(cudaMemcpy(g_dw.data(), d_dw.data, d_dw.nbytes(), cudaMemcpyDeviceToHost));
-    return check_tensor("gemm.y", g_y, r_y, 1e-4f) &
-           check_tensor("gemm.dx", g_dx, r_dx, 1e-4f) &
-           check_tensor("gemm.dw", g_dw, r_dw, 1e-4f);
+    return check_tensor("gemm.y", g_y, r_y, 1e-4f) & check_tensor("gemm.dx", g_dx, r_dx, 1e-4f) & check_tensor("gemm.dw", g_dw, r_dw, 1e-4f);
 }
 
 bool test_swiglu(const std::string& dir, aphelion::GpuArena& arena) {
@@ -128,9 +123,7 @@ bool test_swiglu(const std::string& dir, aphelion::GpuArena& arena) {
     CUDA_CHECK(cudaMemcpy(g_out.data(), d_out.data, d_out.nbytes(), cudaMemcpyDeviceToHost));
     CUDA_CHECK(cudaMemcpy(g_dg.data(), d_dg.data, d_dg.nbytes(), cudaMemcpyDeviceToHost));
     CUDA_CHECK(cudaMemcpy(g_du.data(), d_du.data, d_du.nbytes(), cudaMemcpyDeviceToHost));
-    return check_tensor("swiglu.out", g_out, r_out, 1e-4f) &
-           check_tensor("swiglu.dg", g_dg, r_dg, 1e-4f) &
-           check_tensor("swiglu.du", g_du, r_du, 1e-4f);
+    return check_tensor("swiglu.out", g_out, r_out, 1e-4f) & check_tensor("swiglu.dg", g_dg, r_dg, 1e-4f) & check_tensor("swiglu.du", g_du, r_du, 1e-4f);
 }
 
 bool test_rope_qknorm(const std::string& dir, aphelion::GpuArena& arena) {
@@ -161,17 +154,15 @@ bool test_rope_qknorm(const std::string& dir, aphelion::GpuArena& arena) {
     CUDA_CHECK(cudaMemcpy(g_rstd.data(), d_rstd.data, d_rstd.nbytes(), cudaMemcpyDeviceToHost));
     CUDA_CHECK(cudaMemcpy(g_dx.data(), d_dx.data, d_dx.nbytes(), cudaMemcpyDeviceToHost));
     CUDA_CHECK(cudaMemcpy(g_dw.data(), d_dw.data, d_dw.nbytes(), cudaMemcpyDeviceToHost));
-    return check_tensor("rope.out", g_out, r_out, 1e-4f) &
-           check_tensor("rope.rstd", g_rstd, r_rstd, 1e-4f) &
-           check_tensor("rope.dx", g_dx, r_dx, 1e-4f) &
-           check_tensor("rope.dw", g_dw, r_dw, 1e-4f);
+    return check_tensor("rope.out", g_out, r_out, 1e-4f) & check_tensor("rope.rstd", g_rstd, r_rstd, 1e-4f) &
+           check_tensor("rope.dx", g_dx, r_dx, 1e-4f) & check_tensor("rope.dw", g_dw, r_dw, 1e-4f);
 }
 
 bool test_attention(const std::string& dir, aphelion::GpuArena& arena) {
     FILE* f = open_oracle(dir, "attention.bin");
-    int32_t magic, B, T, H_q, H_kv, D, prefix_len;
+    int32_t magic, B, T, H_q, H_kv, D, prefix_len, window_size;
     read_exact(f, &magic, 4); read_exact(f, &B, 4); read_exact(f, &T, 4); read_exact(f, &H_q, 4);
-    read_exact(f, &H_kv, 4); read_exact(f, &D, 4); read_exact(f, &prefix_len, 4);
+    read_exact(f, &H_kv, 4); read_exact(f, &D, 4); read_exact(f, &prefix_len, 4); read_exact(f, &window_size, 4);
     size_t nq = static_cast<size_t>(B) * T * H_q * D, nkv = static_cast<size_t>(B) * T * H_kv * D, nlse = static_cast<size_t>(B) * H_q * T;
     std::vector<float> h_q(nq), h_k(nkv), h_v(nkv), h_do(nq), r_out(nq), r_lse(nlse), r_dq(nq), r_dk(nkv), r_dv(nkv);
     read_exact(f, h_q.data(), nq * 4); read_exact(f, h_k.data(), nkv * 4); read_exact(f, h_v.data(), nkv * 4);
@@ -189,9 +180,9 @@ bool test_attention(const std::string& dir, aphelion::GpuArena& arena) {
     CUDA_CHECK(cudaMemcpy(d_k.data, h_k.data(), d_k.nbytes(), cudaMemcpyHostToDevice));
     CUDA_CHECK(cudaMemcpy(d_v.data, h_v.data(), d_v.nbytes(), cudaMemcpyHostToDevice));
     CUDA_CHECK(cudaMemcpy(d_do.data, h_do.data(), d_do.nbytes(), cudaMemcpyHostToDevice));
-    aphelion::attention_forward(d_out.data, d_lse.data, d_q.data, d_k.data, d_v.data, B, T, H_q, H_kv, D, prefix_len);
+    aphelion::attention_forward(d_out.data, d_lse.data, d_q.data, d_k.data, d_v.data, B, T, H_q, H_kv, D, prefix_len, window_size);
     aphelion::attention_backward(d_dq.data, d_dk.data, d_dv.data, d_delta.data, d_do.data, d_out.data,
-                                 d_q.data, d_k.data, d_v.data, d_lse.data, B, T, H_q, H_kv, D, prefix_len);
+                                 d_q.data, d_k.data, d_v.data, d_lse.data, B, T, H_q, H_kv, D, prefix_len, window_size);
     CUDA_CHECK(cudaDeviceSynchronize());
 
     std::vector<float> g_out(nq), g_lse(nlse), g_dq(nq), g_dk(nkv), g_dv(nkv);
@@ -233,8 +224,7 @@ bool test_chunked_ce(const std::string& dir, aphelion::GpuArena& arena) {
     CUDA_CHECK(cudaMemcpy(g_loss.data(), d_loss.data, 4, cudaMemcpyDeviceToHost));
     CUDA_CHECK(cudaMemcpy(g_dh.data(), d_dh.data, d_dh.nbytes(), cudaMemcpyDeviceToHost));
     CUDA_CHECK(cudaMemcpy(g_dw.data(), d_dw.data, d_dw.nbytes(), cudaMemcpyDeviceToHost));
-    return check_tensor("ce.loss", g_loss, r_loss, 1e-4f) &
-           check_tensor("ce.dh", g_dh, r_dh, 1e-4f) & check_tensor("ce.dw", g_dw, r_dw, 1e-4f);
+    return check_tensor("ce.loss", g_loss, r_loss, 1e-4f) & check_tensor("ce.dh", g_dh, r_dh, 1e-4f) & check_tensor("ce.dw", g_dw, r_dw, 1e-4f);
 }
 
 bool test_adamw(const std::string& dir, aphelion::GpuArena& arena) {
@@ -262,8 +252,7 @@ bool test_adamw(const std::string& dir, aphelion::GpuArena& arena) {
     CUDA_CHECK(cudaMemcpy(g_p.data(), d_p.data, d_p.nbytes(), cudaMemcpyDeviceToHost));
     CUDA_CHECK(cudaMemcpy(g_m.data(), d_m.data, d_m.nbytes(), cudaMemcpyDeviceToHost));
     CUDA_CHECK(cudaMemcpy(g_v.data(), d_v.data, d_v.nbytes(), cudaMemcpyDeviceToHost));
-    return check_tensor("adamw.p", g_p, r_p, 1e-4f) &
-           check_tensor("adamw.m", g_m, r_m, 1e-4f) & check_tensor("adamw.v", g_v, r_v, 1e-4f);
+    return check_tensor("adamw.p", g_p, r_p, 1e-4f) & check_tensor("adamw.m", g_m, r_m, 1e-4f) & check_tensor("adamw.v", g_v, r_v, 1e-4f);
 }
 
 } // namespace
