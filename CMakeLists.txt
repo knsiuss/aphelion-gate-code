@@ -40,3 +40,6 @@ target_compile_options(aphelion_core PRIVATE
 
 add_executable(test_parity tests/test_parity.cu)
 target_link_libraries(test_parity PRIVATE aphelion_core)
+
+add_executable(aphelion_train src/train.cu)
+target_link_libraries(aphelion_train PRIVATE aphelion_core)
