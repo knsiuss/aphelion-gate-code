@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Train a 32,768-vocab BPE tokenizer with 32 control tokens and pack a .bin shard."""
+"""Train a 32,768-vocab BPE tokenizer (train-only) and pack train/val APDS uint16 shards."""
 
 import argparse
 import os
@@ -53,6 +53,15 @@ def train_tokenizer(texts: list[str], save_path: str) -> Tokenizer:
     return tok
 
 
+def encode_texts(tok: Tokenizer, texts: list[str]) -> np.ndarray:
+    eos_id = tok.token_to_id("<|eos|>")
+    all_ids: list[int] = []
+    for enc in tok.encode_batch(texts):
+        all_ids.extend(enc.ids)
+        all_ids.append(eos_id)
+    return np.asarray(all_ids, dtype=np.uint16)
+
+
 def write_shard(path: str, tokens: np.ndarray, vocab_size: int) -> None:
     assert tokens.dtype == np.uint16
     num_tokens = int(tokens.size)
@@ -71,25 +80,25 @@ def write_shard(path: str, tokens: np.ndarray, vocab_size: int) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--dataset", default="roneneldan/TinyStories")
-    parser.add_argument("--split", default="train[:20000]")
+    parser.add_argument("--train-split", default="train[:50000]")
+    parser.add_argument("--val-split", default="validation[:2000]")
     parser.add_argument("--tok-out", default="/tmp/aphelion_tok.json")
-    parser.add_argument("--shard-out", default="/tmp/aphelion_real.bin")
+    parser.add_argument("--train-out", default="/tmp/aphelion_train.bin")
+    parser.add_argument("--val-out", default="/tmp/aphelion_val.bin")
     args = parser.parse_args()
 
-    print(f"[INFO] Loading {args.dataset} ({args.split})...")
-    ds = load_dataset(args.dataset, split=args.split)
-    texts = [row["text"] for row in ds if row.get("text")]
+    print(f"[INFO] Loading {args.dataset} (train={args.train_split}, val={args.val_split})...")
+    ds_train = load_dataset(args.dataset, split=args.train_split)
+    ds_val = load_dataset(args.dataset, split=args.val_split)
 
-    tok = train_tokenizer(texts, args.tok_out)
-    eos_id = tok.token_to_id("<|eos|>")
+    train_texts = [row["text"] for row in ds_train if row.get("text")]
+    val_texts = [row["text"] for row in ds_val if row.get("text")]
 
-    all_ids: list[int] = []
-    for enc in tok.encode_batch(texts):
-        all_ids.extend(enc.ids)
-        all_ids.append(eos_id)
+    tok = train_tokenizer(train_texts, args.tok_out)
+    vsize = tok.get_vocab_size()
 
-    arr = np.asarray(all_ids, dtype=np.uint16)
-    write_shard(args.shard_out, arr, tok.get_vocab_size())
+    write_shard(args.train_out, encode_texts(tok, train_texts), vsize)
+    write_shard(args.val_out, encode_texts(tok, val_texts), vsize)
 
 
 if __name__ == "__main__":
