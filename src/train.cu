@@ -1,12 +1,42 @@
 #include "aphelion/arena.hpp"
+#include "aphelion/checkpoint.hpp"
 #include "aphelion/cuda_utils.hpp"
+#include "aphelion/dataloader.hpp"
 #include "aphelion/kernels.hpp"
 #include "aphelion/model_v0.hpp"
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <string>
 #include <vector>
 
 namespace {
+
+struct CliArgs {
+    std::string shard_path;
+    std::string ckpt_in;
+    std::string ckpt_out;
+    int steps = 150;
+    float lr = 3e-4f;
+    int64_t batch_size = 2;
+    int64_t seq_len = 32;
+    int64_t chunk_rows = 8;
+};
+
+CliArgs parse_args(int argc, char** argv) {
+    CliArgs a;
+    for (int i = 1; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--shard") == 0 && i + 1 < argc) a.shard_path = argv[++i];
+        else if (std::strcmp(argv[i], "--ckpt-in") == 0 && i + 1 < argc) a.ckpt_in = argv[++i];
+        else if (std::strcmp(argv[i], "--ckpt-out") == 0 && i + 1 < argc) a.ckpt_out = argv[++i];
+        else if (std::strcmp(argv[i], "--steps") == 0 && i + 1 < argc) a.steps = std::atoi(argv[++i]);
+        else if (std::strcmp(argv[i], "--lr") == 0 && i + 1 < argc) a.lr = std::strtof(argv[++i], nullptr);
+        else if (std::strcmp(argv[i], "--B") == 0 && i + 1 < argc) a.batch_size = std::atoll(argv[++i]);
+        else if (std::strcmp(argv[i], "--T") == 0 && i + 1 < argc) a.seq_len = std::atoll(argv[++i]);
+    }
+    return a;
+}
 
 void step_adamw_v0(const aphelion::V0Config& cfg, aphelion::V0Weights& w,
                    const aphelion::V0Grads& g, float* m_ptr, float* v_ptr,
@@ -37,24 +67,16 @@ void step_adamw_v0(const aphelion::V0Config& cfg, aphelion::V0Weights& w,
     apply(w.w_down, g.w_down, L * D * D_ff, 0.01f);
 }
 
-int64_t count_v0_params(const aphelion::V0Config& cfg) {
-    int64_t L = cfg.n_layers, D = cfg.d_model, D_ff = cfg.d_ff;
-    int64_t q_dim = cfg.n_q_heads * cfg.d_head;
-    int64_t kv_dim = cfg.n_kv_heads * cfg.d_head;
-    return cfg.vocab_size * D + D +
-           L * (2 * D + q_dim * D + 2 * kv_dim * D + D * q_dim + 2 * cfg.d_head + 2 * D_ff * D + D * D_ff);
-}
-
 } // namespace
 
 int main(int argc, char** argv) {
-    static_assert(!aphelion::kUseBf16, "Gate 0 overfit harness runs in FP32");
-    int steps = (argc > 1) ? std::atoi(argv[1]) : 150;
-    float lr = (argc > 2) ? std::strtof(argv[2], nullptr) : 3e-4f;
+    static_assert(!aphelion::kUseBf16, "Gate 0 trainer runs in FP32 on T4");
+    CliArgs args = parse_args(argc, argv);
 
     aphelion::V0Config cfg;
-    const int64_t B = 2, T = 32, chunk_rows = 8;
-    int64_t n_params = count_v0_params(cfg);
+    const int64_t B = args.batch_size;
+    const int64_t T = args.seq_len;
+    const int64_t bt = B * T;
 
     aphelion::GpuArena arena;
     arena.init(1024ULL * 1024 * 1024);
@@ -67,34 +89,73 @@ int main(int argc, char** argv) {
     aphelion::V0Grads grads;
     aphelion::v0_init_weights_and_grads(arena, cfg, weights, grads);
 
+    int64_t n_params = static_cast<int64_t>(weights.total_floats(cfg));
     float* d_m = arena.alloc<float>({n_params}).data;
     float* d_v = arena.alloc<float>({n_params}).data;
-    auto d_in = arena.alloc<int32_t>({B * T});
-    auto d_tgt = arena.alloc<int32_t>({B * T});
+    auto d_in = arena.alloc<int32_t>({bt});
+    auto d_tgt = arena.alloc<int32_t>({bt});
 
     aphelion::V0Scratch scratch;
-    aphelion::v0_alloc_scratch(arena, cfg, B, T, chunk_rows, scratch);
+    aphelion::v0_alloc_scratch(arena, cfg, B, T, args.chunk_rows, scratch);
 
-    std::vector<int32_t> h_in(B * T), h_tgt(B * T);
-    for (int64_t i = 0; i < B * T; ++i) {
-        h_in[i] = static_cast<int32_t>((i * 37 + 11) % cfg.vocab_size);
-        h_tgt[i] = static_cast<int32_t>(((i + 1) * 37 + 11) % cfg.vocab_size);
+    aphelion::BinaryShardLoader loader;
+    bool use_shard = !args.shard_path.empty();
+    if (use_shard) loader.open(args.shard_path);
+
+    aphelion::TrainStateMeta meta{0, 42, args.lr, n_params, 0};
+    if (!args.ckpt_in.empty()) {
+        aphelion::load_checkpoint(args.ckpt_in, cfg, weights, d_m, d_v, meta);
+        if (use_shard) loader.seek(meta.data_pos);
+        std::printf("[RESUME] step=%d data_pos=%llu lr=%.2e\n",
+                    meta.step, static_cast<unsigned long long>(meta.data_pos), meta.lr);
     }
-    CUDA_CHECK(cudaMemcpy(d_in.data, h_in.data(), d_in.nbytes(), cudaMemcpyHostToDevice));
-    CUDA_CHECK(cudaMemcpy(d_tgt.data, h_tgt.data(), d_tgt.nbytes(), cudaMemcpyHostToDevice));
 
-    float loss = 0.0f;
-    for (int s = 1; s <= steps; ++s) {
-        aphelion::v0_forward_backward(blas, cfg, weights, grads, scratch,
-                                      d_in.data, d_tgt.data, B, T, chunk_rows, &loss);
-        CUDA_CHECK(cudaDeviceSynchronize());
-        step_adamw_v0(cfg, weights, grads, d_m, d_v, lr, s);
-        CUDA_CHECK(cudaDeviceSynchronize());
-
-        if (s == 1 || s % 15 == 0 || s == steps) {
-            std::printf("[step %4d/%4d] loss = %.6f (arena=%zu MiB)\n",
-                        s, steps, loss, arena.used_bytes() / (1024 * 1024));
+    std::vector<int32_t> h_in(bt), h_tgt(bt);
+    if (!use_shard) {
+        for (int64_t i = 0; i < bt; ++i) {
+            h_in[i] = static_cast<int32_t>((i * 37 + 11) % cfg.vocab_size);
+            h_tgt[i] = static_cast<int32_t>(((i + 1) * 37 + 11) % cfg.vocab_size);
         }
+        CUDA_CHECK(cudaMemcpy(d_in.data, h_in.data(), d_in.nbytes(), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_tgt.data, h_tgt.data(), d_tgt.nbytes(), cudaMemcpyHostToDevice));
+    }
+
+    int start_step = meta.step + 1;
+    int end_step = meta.step + args.steps;
+    float loss = 0.0f;
+
+    auto t0 = std::chrono::steady_clock::now();
+    for (int s = start_step; s <= end_step; ++s) {
+        if (use_shard) {
+            loader.next_batch(h_in.data(), h_tgt.data(), B, T);
+            CUDA_CHECK(cudaMemcpy(d_in.data, h_in.data(), d_in.nbytes(), cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemcpy(d_tgt.data, h_tgt.data(), d_tgt.nbytes(), cudaMemcpyHostToDevice));
+        }
+
+        aphelion::v0_forward_backward(blas, cfg, weights, grads, scratch,
+                                      d_in.data, d_tgt.data, B, T, args.chunk_rows, &loss);
+        CUDA_CHECK(cudaDeviceSynchronize());
+        step_adamw_v0(cfg, weights, grads, d_m, d_v, meta.lr, s);
+        CUDA_CHECK(cudaDeviceSynchronize());
+
+        meta.step = s;
+        if (use_shard) meta.data_pos = loader.position();
+
+        if (s == start_step || s % 10 == 0 || s == end_step) {
+            double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+            double tok_s = static_cast<double>(s - start_step + 1) * bt / (sec > 1e-6 ? sec : 1e-6);
+            std::printf("[step %4d/%4d] loss=%.6f tok/s=%.0f pos=%llu arena=%zu MiB\n",
+                        s, end_step, loss, tok_s,
+                        static_cast<unsigned long long>(meta.data_pos),
+                        arena.used_bytes() / (1024 * 1024));
+        }
+    }
+
+    if (!args.ckpt_out.empty()) {
+        aphelion::save_checkpoint(args.ckpt_out, cfg, weights, d_m, d_v, meta);
+        std::printf("[CKPT] Saved step=%d pos=%llu to %s\n",
+                    meta.step, static_cast<unsigned long long>(meta.data_pos),
+                    args.ckpt_out.c_str());
     }
 
     blas.destroy();
