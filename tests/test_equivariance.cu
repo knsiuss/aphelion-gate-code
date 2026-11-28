@@ -52,13 +52,20 @@ int main() {
         }
     }
 
-    auto d_q = arena.alloc<float>({B, D});
-    auto d_opts = arena.alloc<float>({B, K, D});
-    auto d_opts_perm = arena.alloc<float>({B, K, D});
+    auto d_q_f32 = arena.alloc<float>({B, D});
+    auto d_opts_f32 = arena.alloc<float>({B, K, D});
+    auto d_opts_perm_f32 = arena.alloc<float>({B, K, D});
+    CUDA_CHECK(cudaMemcpy(d_q_f32.data, h_q.data(), d_q_f32.nbytes(), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_opts_f32.data, h_opts.data(), d_opts_f32.nbytes(), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_opts_perm_f32.data, h_opts_perm.data(), d_opts_perm_f32.nbytes(), cudaMemcpyHostToDevice));
+
+    auto d_q = arena.alloc<aphelion::scalar_t>({B, D});
+    auto d_opts = arena.alloc<aphelion::scalar_t>({B, K, D});
+    auto d_opts_perm = arena.alloc<aphelion::scalar_t>({B, K, D});
+    aphelion::cast_f32_to_scalar(d_q.data, d_q_f32.data, B * D);
+    aphelion::cast_f32_to_scalar(d_opts.data, d_opts_f32.data, B * K * D);
+    aphelion::cast_f32_to_scalar(d_opts_perm.data, d_opts_perm_f32.data, B * K * D);
     auto d_tgt = arena.alloc<int32_t>({B});
-    CUDA_CHECK(cudaMemcpy(d_q.data, h_q.data(), d_q.nbytes(), cudaMemcpyHostToDevice));
-    CUDA_CHECK(cudaMemcpy(d_opts.data, h_opts.data(), d_opts.nbytes(), cudaMemcpyHostToDevice));
-    CUDA_CHECK(cudaMemcpy(d_opts_perm.data, h_opts_perm.data(), d_opts_perm.nbytes(), cudaMemcpyHostToDevice));
 
     // 1. Test exact permutation equivariance
     std::vector<float> l_orig(B * K), l_perm(B * K);
