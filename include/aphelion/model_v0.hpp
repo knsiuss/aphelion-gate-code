@@ -21,6 +21,25 @@ struct V0Config {
     int64_t swa_period  = 4; // 3 local SWA layers : 1 global layer
     float   rms_eps     = 1e-6f;
     float   rope_theta  = 10000.0f;
+
+    static V0Config proxy_15m() {
+        return V0Config{};
+    }
+
+    static V0Config gatecore_200m() {
+        V0Config c;
+        c.n_layers    = 28;
+        c.d_model     = 768;
+        c.d_ff        = 2048;
+        c.n_q_heads   = 12;
+        c.n_kv_heads  = 4;
+        c.d_head      = 64;
+        c.vocab_size  = 32768;
+        c.max_seq_len = 4096;
+        c.swa_window  = 512;
+        c.swa_period  = 4;
+        return c;
+    }
 };
 
 struct V0Weights {

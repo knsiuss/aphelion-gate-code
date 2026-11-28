@@ -19,6 +19,7 @@ struct CliArgs {
     std::string val_shard_path;
     std::string ckpt_in;
     std::string ckpt_out;
+    std::string arch = "15m";
     int steps = 150;
     int warmup_steps = 10;
     int decay_steps = 20;
@@ -50,6 +51,7 @@ CliArgs parse_args(int argc, char** argv) {
         else if (std::strcmp(argv[i], "--B") == 0 && i + 1 < argc) a.batch_size = std::atoll(argv[++i]);
         else if (std::strcmp(argv[i], "--T") == 0 && i + 1 < argc) a.seq_len = std::atoll(argv[++i]);
         else if (std::strcmp(argv[i], "--chunk-rows") == 0 && i + 1 < argc) a.chunk_rows = std::atoll(argv[++i]);
+        else if (std::strcmp(argv[i], "--arch") == 0 && i + 1 < argc) a.arch = argv[++i];
     }
     if (a.grad_accum < 1) a.grad_accum = 1;
     if (a.chunk_rows < 1) a.chunk_rows = 128;
@@ -130,12 +132,19 @@ int main(int argc, char** argv) {
     static_assert(!aphelion::kUseBf16, "Gate 0 trainer runs in FP32 on T4");
     CliArgs args = parse_args(argc, argv);
 
-    aphelion::V0Config cfg;
+    aphelion::V0Config cfg = (args.arch == "200m")
+        ? aphelion::V0Config::gatecore_200m()
+        : aphelion::V0Config::proxy_15m();
+
     const int64_t B = args.batch_size, T = args.seq_len, bt = B * T;
     const int64_t chunk_rows = (args.chunk_rows > bt) ? bt : args.chunk_rows;
 
+    // 200M FP32 needs ~3.3 GiB for weights/grads/AdamW + scratch; 15M needs < 1 GiB
+    size_t arena_bytes = (args.arch == "200m")
+        ? (6ULL * 1024 * 1024 * 1024)
+        : (2ULL * 1024 * 1024 * 1024);
     aphelion::GpuArena arena;
-    arena.init(2ULL * 1024 * 1024 * 1024);
+    arena.init(arena_bytes);
 
     size_t ws_bytes = 16ULL * 1024 * 1024;
     aphelion::BlasContext blas;
@@ -146,6 +155,11 @@ int main(int argc, char** argv) {
     aphelion::v0_init_weights_and_grads(arena, cfg, weights, grads);
 
     int64_t n_params = static_cast<int64_t>(weights.total_floats(cfg));
+    std::printf("[ARCH] %s | %.2fM params | L=%lld D=%lld D_ff=%lld H=%lld/%lld\n",
+                args.arch.c_str(), static_cast<double>(n_params) / 1e6,
+                static_cast<long long>(cfg.n_layers), static_cast<long long>(cfg.d_model),
+                static_cast<long long>(cfg.d_ff), static_cast<long long>(cfg.n_q_heads),
+                static_cast<long long>(cfg.n_kv_heads));
     float* d_m = arena.alloc<float>({n_params}).data;
     float* d_v = arena.alloc<float>({n_params}).data;
     float* d_norm_sq = arena.alloc<float>({1}).data;
