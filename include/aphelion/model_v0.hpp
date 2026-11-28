@@ -44,24 +44,6 @@ struct V0Config {
     }
 };
 
-struct V0Weights {
-    float* tok_emb = nullptr;
-    float* final_norm = nullptr;
-    float* attn_norm = nullptr;
-    float* wq = nullptr;
-    float* wk = nullptr;
-    float* wv = nullptr;
-    float* wo = nullptr;
-    float* q_norm = nullptr;
-    float* k_norm = nullptr;
-    float* ffn_norm = nullptr;
-    float* w_gate = nullptr;
-    float* w_up = nullptr;
-    float* w_down = nullptr;
-
-    size_t total_floats(const V0Config& cfg) const;
-};
-
 struct V0ComputeWeights {
     scalar_t* tok_emb = nullptr;
     scalar_t* final_norm = nullptr;
@@ -78,11 +60,36 @@ struct V0ComputeWeights {
     scalar_t* w_down = nullptr;
 };
 
+struct V0Weights {
+    float* tok_emb = nullptr;
+    float* final_norm = nullptr;
+    float* attn_norm = nullptr;
+    float* wq = nullptr;
+    float* wk = nullptr;
+    float* wv = nullptr;
+    float* wo = nullptr;
+    float* q_norm = nullptr;
+    float* k_norm = nullptr;
+    float* ffn_norm = nullptr;
+    float* w_gate = nullptr;
+    float* w_up = nullptr;
+    float* w_down = nullptr;
+
+    // Compute view of the master weights: typed aliases in FP32, dedicated
+    // BF16 shadows that need a v0_sync_compute_weights() after every update.
+    V0ComputeWeights cw;
+
+    size_t total_floats(const V0Config& cfg) const;
+};
+
 void v0_alloc_compute_weights(GpuArena& arena, const V0Config& cfg,
                               const V0Weights& master, V0ComputeWeights& cw);
 
 void v0_sync_compute_weights(const V0Config& cfg, const V0Weights& master,
                              V0ComputeWeights& cw, cudaStream_t stream = nullptr);
+
+void v0_sync_compute_weights(const V0Config& cfg, V0Weights& master,
+                             cudaStream_t stream = nullptr);
 
 struct V0Grads {
     float* tok_emb = nullptr;
@@ -145,6 +152,7 @@ struct V0Scratch {
     scalar_t* ce_logits = nullptr;
     scalar_t* d_w_emb_tmp = nullptr;
     scalar_t* d_w_emb_acc = nullptr;
+    float* logits_f32 = nullptr; // staging for the host logits copy, f32 in every build
     float* loss_val = nullptr;
 };
 
