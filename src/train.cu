@@ -27,9 +27,9 @@ struct CliArgs {
     int eval_steps = 10;
     float lr = 1e-3f;
     float max_grad_norm = 1.0f;
-    int64_t batch_size = 2;
-    int64_t seq_len = 32;
-    int64_t chunk_rows = 8;
+    int64_t batch_size = 4;
+    int64_t seq_len = 128;
+    int64_t chunk_rows = 128;
 };
 
 CliArgs parse_args(int argc, char** argv) {
@@ -49,8 +49,10 @@ CliArgs parse_args(int argc, char** argv) {
         else if (std::strcmp(argv[i], "--clip") == 0 && i + 1 < argc) a.max_grad_norm = std::strtof(argv[++i], nullptr);
         else if (std::strcmp(argv[i], "--B") == 0 && i + 1 < argc) a.batch_size = std::atoll(argv[++i]);
         else if (std::strcmp(argv[i], "--T") == 0 && i + 1 < argc) a.seq_len = std::atoll(argv[++i]);
+        else if (std::strcmp(argv[i], "--chunk-rows") == 0 && i + 1 < argc) a.chunk_rows = std::atoll(argv[++i]);
     }
     if (a.grad_accum < 1) a.grad_accum = 1;
+    if (a.chunk_rows < 1) a.chunk_rows = 128;
     return a;
 }
 
@@ -86,7 +88,7 @@ void for_each_v0_param(const aphelion::V0Config& cfg, aphelion::V0Weights& w,
 
 float clip_global_grad_norm(const aphelion::V0Config& cfg, aphelion::V0Weights& w,
                             aphelion::V0Grads& g, float* d_norm_sq, float max_norm) {
-    CUDA_CHECK(cudaMemset(d_norm_sq, 0, sizeof(float)));
+    CUDA_CHECK(cudaMemsetAsync(d_norm_sq, 0, sizeof(float)));
     for_each_v0_param(cfg, w, g, [&](float*, float* gr, int64_t n, float) {
         aphelion::grad_norm_sq_accum(d_norm_sq, gr, n);
     });
@@ -117,7 +119,6 @@ float eval_val_loss(const aphelion::BlasContext& blas, const aphelion::V0Config&
         CUDA_CHECK(cudaMemcpy(d_tgt, h_tgt.data(), nbytes, cudaMemcpyHostToDevice));
         float loss = 0.0f;
         aphelion::v0_forward_loss(blas, cfg, w, s, d_in, d_tgt, B, T, chunk_rows, &loss);
-        CUDA_CHECK(cudaDeviceSynchronize());
         sum += static_cast<double>(loss);
     }
     return static_cast<float>(sum / static_cast<double>(eval_steps));
@@ -131,11 +132,12 @@ int main(int argc, char** argv) {
 
     aphelion::V0Config cfg;
     const int64_t B = args.batch_size, T = args.seq_len, bt = B * T;
+    const int64_t chunk_rows = (args.chunk_rows > bt) ? bt : args.chunk_rows;
 
     aphelion::GpuArena arena;
-    arena.init(1024ULL * 1024 * 1024);
+    arena.init(2ULL * 1024 * 1024 * 1024);
 
-    size_t ws_bytes = 8ULL * 1024 * 1024;
+    size_t ws_bytes = 16ULL * 1024 * 1024;
     aphelion::BlasContext blas;
     blas.init(arena.alloc_raw(ws_bytes), ws_bytes);
 
@@ -151,7 +153,7 @@ int main(int argc, char** argv) {
     auto d_tgt = arena.alloc<int32_t>({bt});
 
     aphelion::V0Scratch scratch;
-    aphelion::v0_alloc_scratch(arena, cfg, B, T, args.chunk_rows, scratch);
+    aphelion::v0_alloc_scratch(arena, cfg, B, T, chunk_rows, scratch);
 
     aphelion::BinaryShardLoader loader, val_loader;
     bool use_shard = !args.shard_path.empty();
@@ -191,9 +193,8 @@ int main(int argc, char** argv) {
             }
             float micro_loss = 0.0f;
             aphelion::v0_forward_backward(blas, cfg, weights, grads, scratch,
-                                          d_in.data, d_tgt.data, B, T, args.chunk_rows,
+                                          d_in.data, d_tgt.data, B, T, chunk_rows,
                                           &micro_loss, nullptr, m > 0);
-            CUDA_CHECK(cudaDeviceSynchronize());
             loss_sum += static_cast<double>(micro_loss);
         }
 
@@ -215,12 +216,12 @@ int main(int argc, char** argv) {
             m_ptr += n;
             v_ptr += n;
         });
-        CUDA_CHECK(cudaDeviceSynchronize());
 
         meta.step = s;
         if (use_shard) meta.data_pos = loader.position();
 
         if (s == start_step || s % 10 == 0 || s == end_step) {
+            CUDA_CHECK(cudaDeviceSynchronize());
             double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
             double tok_s = static_cast<double>(s - start_step + 1) * bt * args.grad_accum / (sec > 1e-6 ? sec : 1e-6);
             std::printf("[step %4d/%4d] loss=%.4f gnorm=%.2f lr=%.2e tok/s=%.0f arena=%zu MiB\n",
@@ -230,11 +231,12 @@ int main(int argc, char** argv) {
         if (use_val && args.eval_every > 0 && (s % args.eval_every == 0 || s == end_step)) {
             float val_loss = eval_val_loss(blas, cfg, weights, scratch, val_loader,
                                            d_in.data, d_tgt.data, h_in, h_tgt,
-                                           B, T, args.chunk_rows, args.eval_steps);
+                                           B, T, chunk_rows, args.eval_steps);
             std::printf("[EVAL step %4d] val_loss=%.4f\n", s, val_loss);
         }
     }
 
+    CUDA_CHECK(cudaDeviceSynchronize());
     if (!args.ckpt_out.empty()) {
         aphelion::save_checkpoint(args.ckpt_out, cfg, weights, d_m, d_v, meta);
         std::printf("[CKPT] Saved step=%d pos=%llu to %s\n",
