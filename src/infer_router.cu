@@ -88,7 +88,7 @@ int main(int argc, char** argv) {
 
     aphelion::V0Weights vw; aphelion::V0Grads vg; aphelion::V0Scratch vs;
     aphelion::v0_init_weights_and_grads(arena, vcfg, vw, vg);
-    aphelion::v0_alloc_scratch(arena, vcfg, B, T, vs);
+    aphelion::v0_alloc_scratch(arena, vcfg, B, T, 8, vs);
 
     aphelion::RouterWeights rw; aphelion::RouterGrads rg; aphelion::RouterScratch rs;
     aphelion::router_init_weights_and_grads(arena, rcfg, rw, rg);
