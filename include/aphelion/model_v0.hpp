@@ -111,10 +111,17 @@ void v0_init_weights_and_grads(GpuArena& arena, const V0Config& cfg,
 void v0_alloc_scratch(GpuArena& arena, const V0Config& cfg, int64_t B, int64_t T,
                       int64_t chunk_rows, V0Scratch& s);
 
+void v0_forward_loss(const BlasContext& blas, const V0Config& cfg,
+                     const V0Weights& w, V0Scratch& s,
+                     const int32_t* input_tokens, const int32_t* target_tokens,
+                     int64_t B, int64_t T, int64_t chunk_rows,
+                     float* host_loss, cudaStream_t stream = nullptr);
+
 void v0_forward_backward(const BlasContext& blas, const V0Config& cfg,
-                       const V0Weights& w, V0Grads& g, V0Scratch& s,
-                       const int32_t* input_tokens, const int32_t* target_tokens,
-                       int64_t B, int64_t T, int64_t chunk_rows,
-                       float* host_loss, cudaStream_t stream = nullptr);
+                         const V0Weights& w, V0Grads& g, V0Scratch& s,
+                         const int32_t* input_tokens, const int32_t* target_tokens,
+                         int64_t B, int64_t T, int64_t chunk_rows,
+                         float* host_loss, cudaStream_t stream = nullptr,
+                         bool accum_grads = false);
 
 } // namespace aphelion
