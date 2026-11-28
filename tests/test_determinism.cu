@@ -39,12 +39,12 @@ void adamw_all(const aphelion::V0Config& cfg, aphelion::V0Weights& w,
     run(w.w_gate, g.w_gate, L * D_ff * D, 0.01f);
     run(w.w_up, g.w_up, L * D_ff * D, 0.01f);
     run(w.w_down, g.w_down, L * D * D_ff, 0.01f);
+    aphelion::v0_sync_compute_weights(cfg, w);
 }
 
 } // namespace
 
 int main() {
-    static_assert(!aphelion::kUseBf16, "Determinism test runs in FP32");
     aphelion::V0Config cfg;
     const int64_t B = 2, T = 16, chunk_rows = 8;
     const float lr = 3e-4f;

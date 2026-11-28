@@ -129,7 +129,6 @@ float eval_val_loss(const aphelion::BlasContext& blas, const aphelion::V0Config&
 } // namespace
 
 int main(int argc, char** argv) {
-    static_assert(!aphelion::kUseBf16, "Gate 0 trainer runs in FP32 on T4");
     CliArgs args = parse_args(argc, argv);
 
     aphelion::V0Config cfg = (args.arch == "200m")
