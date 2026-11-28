@@ -189,4 +189,13 @@ void v0_router_forward_backward(const BlasContext& blas,
                                 int64_t B, int64_t T, int64_t K,
                                 float* host_loss, cudaStream_t stream = nullptr);
 
+void v0_router_forward(const BlasContext& blas,
+                       const V0Config& vcfg, const V0Weights& vw, V0Scratch& vs,
+                       const RouterConfig& rcfg, const RouterWeights& rw, RouterScratch& rs,
+                       const int32_t* d_tokens,
+                       const int32_t* d_decide_pos,
+                       const int32_t* d_opt_pos,
+                       int64_t B, int64_t T, int64_t K,
+                       cudaStream_t stream = nullptr);
+
 } // namespace aphelion

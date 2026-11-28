@@ -460,6 +460,39 @@ void v0_forward_backward(const BlasContext& blas, const V0Config& cfg,
     run_backward_layers(blas, cfg, w, g, s, input_tokens, B, T, accum_grads, stream);
 }
 
+static void v0_backbone_and_gather(const BlasContext& blas,
+                                   const V0Config& vcfg, const V0Weights& vw, V0Scratch& vs,
+                                   const int32_t* input_tokens,
+                                   const int32_t* decide_pos, const int32_t* opt_pos,
+                                   int64_t B, int64_t T, int64_t K,
+                                   bool save_checkpoints, cudaStream_t stream,
+                                   scalar_t*& q_state_buf, scalar_t*& opt_embs_buf) {
+    int64_t D = vcfg.d_model, bt = B * T;
+    run_forward_layers(blas, vcfg, vw, vs, input_tokens, B, T, save_checkpoints, stream);
+    rmsnorm_forward(vs.norm_out, vs.rstd_ln, vs.x_cur, vw.cw.final_norm, bt, D, vcfg.rms_eps, stream);
+
+    q_state_buf = vs.d_x;
+    opt_embs_buf = vs.d_norm;
+    gather_positions_kernel<<<static_cast<unsigned int>(B), 256, 0, stream>>>(q_state_buf, vs.norm_out, decide_pos, B, 1, T, D);
+    gather_positions_kernel<<<static_cast<unsigned int>(B * K), 256, 0, stream>>>(opt_embs_buf, vs.norm_out, opt_pos, B, K, T, D);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void v0_router_forward(const BlasContext& blas,
+                       const V0Config& vcfg, const V0Weights& vw, V0Scratch& vs,
+                       const RouterConfig& rcfg, const RouterWeights& rw, RouterScratch& rs,
+                       const int32_t* d_tokens,
+                       const int32_t* d_decide_pos,
+                       const int32_t* d_opt_pos,
+                       int64_t B, int64_t T, int64_t K,
+                       cudaStream_t stream) {
+    scalar_t* q_state_buf = nullptr;
+    scalar_t* opt_embs_buf = nullptr;
+    v0_backbone_and_gather(blas, vcfg, vw, vs, d_tokens, d_decide_pos, d_opt_pos,
+                           B, T, K, false, stream, q_state_buf, opt_embs_buf);
+    router_forward(blas, rcfg, rw, rs, q_state_buf, opt_embs_buf, B, K, stream);
+}
+
 void v0_router_forward_backward(const BlasContext& blas,
                                 const V0Config& vcfg, const V0Weights& vw, V0Grads& vg, V0Scratch& vs,
                                 const RouterConfig& rcfg, const RouterWeights& rw, RouterGrads& rg, RouterScratch& rs,
@@ -471,14 +504,10 @@ void v0_router_forward_backward(const BlasContext& blas,
     int64_t D = vcfg.d_model, bt = B * T;
 
     vg.zero(vcfg, stream);
-    run_forward_layers(blas, vcfg, vw, vs, input_tokens, B, T, true, stream);
-    rmsnorm_forward(vs.norm_out, vs.rstd_ln, vs.x_cur, vw.cw.final_norm, bt, D, vcfg.rms_eps, stream);
-
-    scalar_t* q_state_buf = vs.d_x;
-    scalar_t* opt_embs_buf = vs.d_norm;
-    gather_positions_kernel<<<static_cast<unsigned int>(B), 256, 0, stream>>>(q_state_buf, vs.norm_out, decide_pos, B, 1, T, D);
-    gather_positions_kernel<<<static_cast<unsigned int>(B * K), 256, 0, stream>>>(opt_embs_buf, vs.norm_out, opt_pos, B, K, T, D);
-    CUDA_CHECK(cudaGetLastError());
+    scalar_t* q_state_buf = nullptr;
+    scalar_t* opt_embs_buf = nullptr;
+    v0_backbone_and_gather(blas, vcfg, vw, vs, input_tokens, decide_pos, opt_pos,
+                           B, T, K, true, stream, q_state_buf, opt_embs_buf);
 
     router_forward_backward(blas, rcfg, rw, rg, rs, q_state_buf, opt_embs_buf, targets, B, K, host_loss, stream);
 
