@@ -77,3 +77,6 @@ target_link_libraries(test_router_dataloader PRIVATE aphelion_core)
 
 add_executable(test_calibration tests/test_calibration.cpp)
 target_link_libraries(test_calibration PRIVATE aphelion_core)
+
+add_executable(aphelion_train_router src/train_router.cu)
+target_link_libraries(aphelion_train_router PRIVATE aphelion_core)
