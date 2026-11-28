@@ -27,6 +27,7 @@ add_library(aphelion_core STATIC
     src/kernels/adamw.cu
     src/kernels/grad_clip.cu
     src/model/gate_v0.cu
+    src/model/router_head.cu
 )
 
 target_include_directories(aphelion_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
