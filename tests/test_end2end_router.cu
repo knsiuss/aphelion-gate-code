@@ -81,6 +81,8 @@ int main() {
             aphelion::adamw_step(p, mp, vp, gr, n, 1e-3f, 0.9f, 0.999f, 1e-8f, 0.0f, step);
             mp += n; vp += n;
         });
+        aphelion::v0_sync_compute_weights(vcfg, vw);
+        aphelion::router_sync_compute_weights(rcfg, rw, rw.cw);
     }
 
     std::printf("[%s] End-to-End Backbone+Router: loss %.4f -> %.4f\n",
