@@ -19,6 +19,7 @@ add_library(aphelion_core STATIC
     src/core/checkpoint.cpp
     src/core/dataloader.cpp
     src/core/router_dataloader.cpp
+    src/core/calibration.cpp
     src/kernels/rmsnorm.cu
     src/kernels/gemm.cu
     src/kernels/swiglu.cu
@@ -73,3 +74,6 @@ target_link_libraries(test_bf16_cast PRIVATE aphelion_core)
 
 add_executable(test_router_dataloader tests/test_router_dataloader.cpp)
 target_link_libraries(test_router_dataloader PRIVATE aphelion_core)
+
+add_executable(test_calibration tests/test_calibration.cpp)
+target_link_libraries(test_calibration PRIVATE aphelion_core)
