@@ -55,8 +55,13 @@ void accum_bf16_to_f32(float* dst, const __nv_bfloat16* src, int64_t numel, cuda
     CUDA_CHECK(cudaGetLastError());
 }
 
-void cast_f32_to_scalar(scalar_t* dst, const float* src, int64_t numel, cudaStream_t stream) {
-    if constexpr (std::is_same_v<scalar_t, __nv_bfloat16>) {
+namespace {
+
+// A non-template `if constexpr` still type-checks the discarded branch, so the
+// scalar dispatch has to sit in a template to keep the bf16 branch uninstantiated.
+template <typename T>
+void cast_f32_to_scalar_impl(T* dst, const float* src, int64_t numel, cudaStream_t stream) {
+    if constexpr (std::is_same_v<T, __nv_bfloat16>) {
         cast_f32_to_bf16(dst, src, numel, stream);
     } else {
         if (dst != src && numel > 0) {
@@ -66,8 +71,9 @@ void cast_f32_to_scalar(scalar_t* dst, const float* src, int64_t numel, cudaStre
     }
 }
 
-void accum_scalar_to_f32(float* dst, const scalar_t* src, int64_t numel, cudaStream_t stream) {
-    if constexpr (std::is_same_v<scalar_t, __nv_bfloat16>) {
+template <typename T>
+void accum_scalar_to_f32_impl(float* dst, const T* src, int64_t numel, cudaStream_t stream) {
+    if constexpr (std::is_same_v<T, __nv_bfloat16>) {
         accum_bf16_to_f32(dst, src, numel, stream);
     } else {
         if (numel <= 0) return;
@@ -75,6 +81,16 @@ void accum_scalar_to_f32(float* dst, const scalar_t* src, int64_t numel, cudaStr
         accum_f32_to_f32_kernel<<<grid, 256, 0, stream>>>(dst, src, numel);
         CUDA_CHECK(cudaGetLastError());
     }
+}
+
+} // namespace
+
+void cast_f32_to_scalar(scalar_t* dst, const float* src, int64_t numel, cudaStream_t stream) {
+    cast_f32_to_scalar_impl(dst, src, numel, stream);
+}
+
+void accum_scalar_to_f32(float* dst, const scalar_t* src, int64_t numel, cudaStream_t stream) {
+    accum_scalar_to_f32_impl(dst, src, numel, stream);
 }
 
 } // namespace aphelion
