@@ -63,3 +63,6 @@ target_link_libraries(test_equivariance PRIVATE aphelion_core)
 
 add_executable(test_end2end_router tests/test_end2end_router.cu)
 target_link_libraries(test_end2end_router PRIVATE aphelion_core)
+
+add_executable(test_bf16_cast tests/test_bf16_cast.cu)
+target_link_libraries(test_bf16_cast PRIVATE aphelion_core)
