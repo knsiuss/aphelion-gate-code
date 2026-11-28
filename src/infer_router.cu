@@ -117,13 +117,11 @@ int main(int argc, char** argv) {
         CUDA_CHECK(cudaMemcpy(d_tok.data, h_tok.data(), d_tok.nbytes(), cudaMemcpyHostToDevice));
         CUDA_CHECK(cudaMemcpy(d_dec.data, h_dec.data(), d_dec.nbytes(), cudaMemcpyHostToDevice));
         CUDA_CHECK(cudaMemcpy(d_opt.data, h_opt.data(), d_opt.nbytes(), cudaMemcpyHostToDevice));
-        CUDA_CHECK(cudaMemcpy(d_tgt.data, h_tgt.data(), d_tgt.nbytes(), cudaMemcpyHostToDevice));
 
-        float dummy_loss = 0.0f;
-        aphelion::v0_router_forward_backward(
-            blas, vcfg, vw, vg, vs, rcfg, rw, rg, rs,
-            d_tok.data, d_dec.data, d_opt.data, d_tgt.data,
-            B, T, K, &dummy_loss);
+        aphelion::v0_router_forward(
+            blas, vcfg, vw, vs, rcfg, rw, rs,
+            d_tok.data, d_dec.data, d_opt.data,
+            B, T, K);
         CUDA_CHECK(cudaMemcpy(batch_logits.data(), rs.logits,
                               static_cast<size_t>(B * K) * sizeof(float), cudaMemcpyDeviceToHost));
 
