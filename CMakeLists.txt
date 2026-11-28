@@ -84,3 +84,6 @@ target_link_libraries(aphelion_train_router PRIVATE aphelion_core)
 
 add_executable(test_router_checkpoint tests/test_router_checkpoint.cu)
 target_link_libraries(test_router_checkpoint PRIVATE aphelion_core)
+
+add_executable(aphelion_infer_router src/infer_router.cu)
+target_link_libraries(aphelion_infer_router PRIVATE aphelion_core)
