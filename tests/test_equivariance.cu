@@ -93,6 +93,7 @@ int main() {
             aphelion::adamw_step(p, mp, vp, gr, n, 3e-3f, 0.9f, 0.999f, 1e-8f, 0.0f, step);
             mp += n; vp += n;
         });
+        aphelion::router_sync_compute_weights(cfg, w, w.cw);
     }
     std::printf("[%s] Router train convergence: loss %.4f -> %.4f\n",
                 (lossN < 0.05f ? "PASS" : "FAIL"), loss0, lossN);
