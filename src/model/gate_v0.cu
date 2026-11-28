@@ -57,6 +57,34 @@ __global__ void gather_positions_kernel(scalar_t* __restrict__ out,
     for (int64_t d = threadIdx.x; d < D; d += blockDim.x) o_row[d] = s_row[d];
 }
 
+__device__ __forceinline__ void atomic_add_scalar(float* dst, float val) {
+    atomicAdd(dst, val);
+}
+
+#ifdef APHELION_BF16
+__device__ __forceinline__ void atomic_add_scalar(__nv_bfloat16* dst, __nv_bfloat16 val) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    atomicAdd(dst, val);
+#else
+    uintptr_t addr = reinterpret_cast<uintptr_t>(dst);
+    unsigned int* base = reinterpret_cast<unsigned int*>(addr & ~3ULL);
+    bool hi = (addr & 2ULL) != 0;
+    unsigned int old_w = *base, assumed;
+    do {
+        assumed = old_w;
+        unsigned short raw = hi ? static_cast<unsigned short>(assumed >> 16)
+                                : static_cast<unsigned short>(assumed & 0xffffu);
+        __nv_bfloat16 cur = *reinterpret_cast<__nv_bfloat16*>(&raw);
+        __nv_bfloat16 nxt = __float2bfloat16(__bfloat162float(cur) + __bfloat162float(val));
+        unsigned short nxt_raw = *reinterpret_cast<unsigned short*>(&nxt);
+        unsigned int new_w = hi ? ((assumed & 0x0000ffffu) | (static_cast<unsigned int>(nxt_raw) << 16))
+                                : ((assumed & 0xffff0000u) | static_cast<unsigned int>(nxt_raw));
+        old_w = atomicCAS(base, assumed, new_w);
+    } while (assumed != old_w);
+#endif
+}
+#endif
+
 __global__ void scatter_add_positions_kernel(scalar_t* __restrict__ dst,
                                              const scalar_t* __restrict__ grad,
                                              const int32_t* __restrict__ pos,
@@ -67,7 +95,7 @@ __global__ void scatter_add_positions_kernel(scalar_t* __restrict__ dst,
     int64_t t = pos[bk];
     scalar_t* d_row = dst + (b * T + t) * D;
     const scalar_t* g_row = grad + bk * D;
-    for (int64_t d = threadIdx.x; d < D; d += blockDim.x) atomicAdd(&d_row[d], g_row[d]);
+    for (int64_t d = threadIdx.x; d < D; d += blockDim.x) atomic_add_scalar(&d_row[d], g_row[d]);
 }
 
 __global__ void init_normal_kernel(float* __restrict__ dst, int64_t numel,
