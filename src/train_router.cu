@@ -1,5 +1,6 @@
 #include "aphelion/arena.hpp"
 #include "aphelion/calibration.hpp"
+#include "aphelion/checkpoint.hpp"
 #include "aphelion/cuda_utils.hpp"
 #include "aphelion/kernels.hpp"
 #include "aphelion/model_v0.hpp"
@@ -56,6 +57,7 @@ void for_each_router_param(const aphelion::RouterConfig& c, aphelion::RouterWeig
 struct TrainRouterArgs {
     std::string train_path;
     std::string val_path;
+    std::string init_backbone_path;
     std::string load_path;
     std::string save_path;
     int64_t batch_size = 4;
@@ -80,6 +82,7 @@ TrainRouterArgs parse_args(int argc, char** argv) {
         std::string v = argv[i + 1];
         if (k == "--train") a.train_path = v;
         else if (k == "--val") a.val_path = v;
+        else if (k == "--init-backbone") a.init_backbone_path = v;
         else if (k == "--load") a.load_path = v;
         else if (k == "--save") a.save_path = v;
         else if (k == "--batch") a.batch_size = std::stoll(v);
@@ -162,6 +165,15 @@ int main(int argc, char** argv) {
     CUDA_CHECK(cudaMemset(vv, 0, static_cast<size_t>(v_n) * sizeof(float)));
     CUDA_CHECK(cudaMemset(rm, 0, static_cast<size_t>(r_n) * sizeof(float)));
     CUDA_CHECK(cudaMemset(rv, 0, static_cast<size_t>(r_n) * sizeof(float)));
+
+    if (!args.init_backbone_path.empty()) {
+        aphelion::TrainStateMeta bb_meta{};
+        aphelion::load_checkpoint(args.init_backbone_path, vcfg, vw, vm, vv, bb_meta);
+        CUDA_CHECK(cudaMemset(vm, 0, static_cast<size_t>(v_n) * sizeof(float)));
+        CUDA_CHECK(cudaMemset(vv, 0, static_cast<size_t>(v_n) * sizeof(float)));
+        aphelion::v0_sync_compute_weights(vcfg, vw);
+        std::printf("[RouterSFT] Warm-started backbone from %s\n", args.init_backbone_path.c_str());
+    }
 
     auto d_tok = arena.alloc<int32_t>({B, T});
     auto d_dec = arena.alloc<int32_t>({B});
