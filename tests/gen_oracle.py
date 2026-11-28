@@ -67,6 +67,7 @@ def gen_swiglu(out_dir: str, numel: int = 32768) -> None:
         for arr in (gate_f32, up_f32, dout_f32, out, d_gate, d_up):
             f.write(arr.astype(np.float32).tobytes())
 
+
 def gen_rope_qknorm(out_dir: str, b: int = 2, t: int = 16, h: int = 4, d: int = 64,
                     eps: float = 1e-6, theta: float = 10000.0) -> None:
     rng = np.random.default_rng(45)
@@ -120,7 +121,6 @@ def gen_attention(out_dir: str, b: int = 2, t: int = 24, h_q: int = 4, h_kv: int
     v = np.repeat(v_raw, rep, axis=1)
     scale = 1.0 / np.sqrt(d)
 
-    # Prefix-bidirectional mask: j <= t OR (t < prefix_len AND j < prefix_len)
     ti = np.arange(t)[:, None]
     ji = np.arange(t)[None, :]
     mask = (ji <= ti) | ((ti < prefix_len) & (ji < prefix_len))
@@ -152,6 +152,7 @@ def gen_attention(out_dir: str, b: int = 2, t: int = 24, h_q: int = 4, h_kv: int
                     dq.transpose(0, 2, 1, 3), dk.transpose(0, 2, 1, 3),
                     dv.transpose(0, 2, 1, 3)):
             f.write(arr.astype(np.float32).tobytes())
+
 
 def gen_chunked_ce(out_dir: str, n: int = 16, d: int = 64, v: int = 128,
                    chunk_rows: int = 4) -> None:
@@ -219,4 +220,6 @@ if __name__ == "__main__":
     gen_swiglu(args.out_dir)
     gen_rope_qknorm(args.out_dir)
     gen_attention(args.out_dir)
-    print(f"[OK] Wrote rmsnorm/gemm/swiglu oracles to {args.out_dir}")
+    gen_chunked_ce(args.out_dir)
+    gen_adamw(args.out_dir)
+    print(f"[OK] Wrote all 7 kernel oracles to {args.out_dir}")
