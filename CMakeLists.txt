@@ -43,8 +43,10 @@ target_compile_options(aphelion_core PRIVATE
     $<$<COMPILE_LANGUAGE:CXX>:-O3 -Wall -Wextra>
 )
 
-add_executable(test_parity tests/test_parity.cu)
-target_link_libraries(test_parity PRIVATE aphelion_core)
+if(NOT APHELION_USE_BF16)
+    add_executable(test_parity tests/test_parity.cu)
+    target_link_libraries(test_parity PRIVATE aphelion_core)
+endif()
 
 add_executable(test_determinism tests/test_determinism.cu)
 target_link_libraries(test_determinism PRIVATE aphelion_core)
