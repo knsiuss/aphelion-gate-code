@@ -3,6 +3,7 @@
 #include "aphelion/cuda_utils.hpp"
 #include "aphelion/kernels.hpp"
 #include "aphelion/model_v0.hpp"
+#include "aphelion/router_checkpoint.hpp"
 #include "aphelion/router_dataloader.hpp"
 #include "aphelion/router_head.hpp"
 #include <cstdio>
@@ -55,6 +56,8 @@ void for_each_router_param(const aphelion::RouterConfig& c, aphelion::RouterWeig
 struct TrainRouterArgs {
     std::string train_path;
     std::string val_path;
+    std::string load_path;
+    std::string save_path;
     int64_t batch_size = 4;
     int64_t steps = 200;
     int64_t log_every = 20;
@@ -77,6 +80,8 @@ TrainRouterArgs parse_args(int argc, char** argv) {
         std::string v = argv[i + 1];
         if (k == "--train") a.train_path = v;
         else if (k == "--val") a.val_path = v;
+        else if (k == "--load") a.load_path = v;
+        else if (k == "--save") a.save_path = v;
         else if (k == "--batch") a.batch_size = std::stoll(v);
         else if (k == "--steps") a.steps = std::stoll(v);
         else if (k == "--log-every") a.log_every = std::stoll(v);
@@ -138,6 +143,14 @@ int main(int argc, char** argv) {
     aphelion::router_init_weights_and_grads(arena, rcfg, rw, rg);
     aphelion::RouterScratch rs;
     aphelion::router_alloc_scratch(arena, rcfg, B, K, rs);
+
+    float cal_temperature = 1.0f;
+    uint64_t ckpt_step = 0;
+    if (!args.load_path.empty()) {
+        aphelion::load_router_checkpoint(args.load_path, vcfg, vw, rcfg, rw, cal_temperature, ckpt_step);
+        std::printf("[RouterSFT] Loaded checkpoint %s (step=%llu, T=%.3f)\n",
+                    args.load_path.c_str(), static_cast<unsigned long long>(ckpt_step), cal_temperature);
+    }
 
     int64_t v_n = static_cast<int64_t>(vw.total_floats(vcfg));
     int64_t r_n = static_cast<int64_t>(rw.total_floats(rcfg));
@@ -232,12 +245,19 @@ int main(int argc, char** argv) {
 
         auto raw = aphelion::eval_calibration(all_logits.data(), all_targets.data(), val_n, K, 1.0f);
         float T_opt = aphelion::fit_temperature(all_logits.data(), all_targets.data(), val_n, K);
+        cal_temperature = T_opt;
         auto cal = aphelion::eval_calibration(all_logits.data(), all_targets.data(), val_n, K, T_opt);
 
         std::printf("\n[Val Raw] T=1.000 | Acc=%.2f%% | NLL=%.4f | Brier=%.4f | ECE=%.4f\n",
                     raw.accuracy * 100.0f, raw.nll, raw.brier_score, raw.ece);
         std::printf("[Val Cal] T=%.3f | Acc=%.2f%% | NLL=%.4f | Brier=%.4f | ECE=%.4f\n",
                     cal.temperature, cal.accuracy * 100.0f, cal.nll, cal.brier_score, cal.ece);
+    }
+
+    if (!args.save_path.empty()) {
+        aphelion::save_router_checkpoint(args.save_path, vcfg, vw, rcfg, rw, cal_temperature,
+                                         ckpt_step + static_cast<uint64_t>(args.steps));
+        std::printf("[RouterSFT] Saved checkpoint %s (T=%.3f)\n", args.save_path.c_str(), cal_temperature);
     }
 
     blas.destroy();
