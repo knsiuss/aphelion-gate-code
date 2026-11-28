@@ -5,6 +5,7 @@
 #include "aphelion/kernels.hpp"
 #include "aphelion/model_v0.hpp"
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -18,7 +19,10 @@ struct CliArgs {
     std::string ckpt_in;
     std::string ckpt_out;
     int steps = 150;
-    float lr = 3e-4f;
+    int warmup_steps = 10;
+    int decay_steps = 20;
+    float lr = 1e-3f;
+    float max_grad_norm = 1.0f;
     int64_t batch_size = 2;
     int64_t seq_len = 32;
     int64_t chunk_rows = 8;
@@ -31,40 +35,64 @@ CliArgs parse_args(int argc, char** argv) {
         else if (std::strcmp(argv[i], "--ckpt-in") == 0 && i + 1 < argc) a.ckpt_in = argv[++i];
         else if (std::strcmp(argv[i], "--ckpt-out") == 0 && i + 1 < argc) a.ckpt_out = argv[++i];
         else if (std::strcmp(argv[i], "--steps") == 0 && i + 1 < argc) a.steps = std::atoi(argv[++i]);
+        else if (std::strcmp(argv[i], "--warmup") == 0 && i + 1 < argc) a.warmup_steps = std::atoi(argv[++i]);
+        else if (std::strcmp(argv[i], "--decay") == 0 && i + 1 < argc) a.decay_steps = std::atoi(argv[++i]);
         else if (std::strcmp(argv[i], "--lr") == 0 && i + 1 < argc) a.lr = std::strtof(argv[++i], nullptr);
+        else if (std::strcmp(argv[i], "--clip") == 0 && i + 1 < argc) a.max_grad_norm = std::strtof(argv[++i], nullptr);
         else if (std::strcmp(argv[i], "--B") == 0 && i + 1 < argc) a.batch_size = std::atoll(argv[++i]);
         else if (std::strcmp(argv[i], "--T") == 0 && i + 1 < argc) a.seq_len = std::atoll(argv[++i]);
     }
     return a;
 }
 
-void step_adamw_v0(const aphelion::V0Config& cfg, aphelion::V0Weights& w,
-                   const aphelion::V0Grads& g, float* m_ptr, float* v_ptr,
-                   float lr, int step) {
+float wsd_lr(int step, int total_steps, int warmup, int decay, float max_lr) {
+    if (warmup > 0 && step <= warmup) {
+        return max_lr * (static_cast<float>(step) / static_cast<float>(warmup));
+    }
+    int decay_start = total_steps - decay;
+    if (decay > 0 && step > decay_start) {
+        float rem = static_cast<float>(total_steps - step);
+        return max_lr * (rem > 0.0f ? rem / static_cast<float>(decay) : 0.0f);
+    }
+    return max_lr;
+}
+
+template <typename Fn>
+void for_each_v0_param(const aphelion::V0Config& cfg, aphelion::V0Weights& w,
+                       aphelion::V0Grads& g, Fn&& fn) {
     int64_t L = cfg.n_layers, D = cfg.d_model, D_ff = cfg.d_ff;
-    int64_t q_dim = cfg.n_q_heads * cfg.d_head;
-    int64_t kv_dim = cfg.n_kv_heads * cfg.d_head;
-    int64_t vd = cfg.vocab_size * D;
+    int64_t q_dim = cfg.n_q_heads * cfg.d_head, kv_dim = cfg.n_kv_heads * cfg.d_head;
+    fn(w.tok_emb, g.tok_emb, cfg.vocab_size * D, 0.0f);
+    fn(w.final_norm, g.final_norm, D, 0.0f);
+    fn(w.attn_norm, g.attn_norm, L * D, 0.0f);
+    fn(w.wq, g.wq, L * q_dim * D, 0.01f);
+    fn(w.wk, g.wk, L * kv_dim * D, 0.01f);
+    fn(w.wv, g.wv, L * kv_dim * D, 0.01f);
+    fn(w.wo, g.wo, L * D * q_dim, 0.01f);
+    fn(w.q_norm, g.q_norm, L * cfg.d_head, 0.0f);
+    fn(w.k_norm, g.k_norm, L * cfg.d_head, 0.0f);
+    fn(w.ffn_norm, g.ffn_norm, L * D, 0.0f);
+    fn(w.w_gate, g.w_gate, L * D_ff * D, 0.01f);
+    fn(w.w_up, g.w_up, L * D_ff * D, 0.01f);
+    fn(w.w_down, g.w_down, L * D * D_ff, 0.01f);
+}
 
-    auto apply = [&](float* p, float* gr, int64_t n, float wd) {
-        aphelion::adamw_step(p, m_ptr, v_ptr, gr, n, lr, 0.9f, 0.999f, 1e-8f, wd, step);
-        m_ptr += n;
-        v_ptr += n;
-    };
-
-    apply(w.tok_emb, g.tok_emb, vd, 0.0f);
-    apply(w.final_norm, g.final_norm, D, 0.0f);
-    apply(w.attn_norm, g.attn_norm, L * D, 0.0f);
-    apply(w.wq, g.wq, L * q_dim * D, 0.01f);
-    apply(w.wk, g.wk, L * kv_dim * D, 0.01f);
-    apply(w.wv, g.wv, L * kv_dim * D, 0.01f);
-    apply(w.wo, g.wo, L * D * q_dim, 0.01f);
-    apply(w.q_norm, g.q_norm, L * cfg.d_head, 0.0f);
-    apply(w.k_norm, g.k_norm, L * cfg.d_head, 0.0f);
-    apply(w.ffn_norm, g.ffn_norm, L * D, 0.0f);
-    apply(w.w_gate, g.w_gate, L * D_ff * D, 0.01f);
-    apply(w.w_up, g.w_up, L * D_ff * D, 0.01f);
-    apply(w.w_down, g.w_down, L * D * D_ff, 0.01f);
+float clip_global_grad_norm(const aphelion::V0Config& cfg, aphelion::V0Weights& w,
+                            aphelion::V0Grads& g, float* d_norm_sq, float max_norm) {
+    CUDA_CHECK(cudaMemset(d_norm_sq, 0, sizeof(float)));
+    for_each_v0_param(cfg, w, g, [&](float*, float* gr, int64_t n, float) {
+        aphelion::grad_norm_sq_accum(d_norm_sq, gr, n);
+    });
+    float h_norm_sq = 0.0f;
+    CUDA_CHECK(cudaMemcpy(&h_norm_sq, d_norm_sq, sizeof(float), cudaMemcpyDeviceToHost));
+    float gnorm = std::sqrt(h_norm_sq);
+    if (max_norm > 0.0f && gnorm > max_norm) {
+        float scale = max_norm / (gnorm + 1e-6f);
+        for_each_v0_param(cfg, w, g, [&](float*, float* gr, int64_t n, float) {
+            aphelion::grad_scale(gr, n, scale);
+        });
+    }
+    return gnorm;
 }
 
 } // namespace
@@ -74,9 +102,7 @@ int main(int argc, char** argv) {
     CliArgs args = parse_args(argc, argv);
 
     aphelion::V0Config cfg;
-    const int64_t B = args.batch_size;
-    const int64_t T = args.seq_len;
-    const int64_t bt = B * T;
+    const int64_t B = args.batch_size, T = args.seq_len, bt = B * T;
 
     aphelion::GpuArena arena;
     arena.init(1024ULL * 1024 * 1024);
@@ -92,6 +118,7 @@ int main(int argc, char** argv) {
     int64_t n_params = static_cast<int64_t>(weights.total_floats(cfg));
     float* d_m = arena.alloc<float>({n_params}).data;
     float* d_v = arena.alloc<float>({n_params}).data;
+    float* d_norm_sq = arena.alloc<float>({1}).data;
     auto d_in = arena.alloc<int32_t>({bt});
     auto d_tgt = arena.alloc<int32_t>({bt});
 
@@ -106,7 +133,7 @@ int main(int argc, char** argv) {
     if (!args.ckpt_in.empty()) {
         aphelion::load_checkpoint(args.ckpt_in, cfg, weights, d_m, d_v, meta);
         if (use_shard) loader.seek(meta.data_pos);
-        std::printf("[RESUME] step=%d data_pos=%llu lr=%.2e\n",
+        std::printf("[RESUME] step=%d data_pos=%llu max_lr=%.2e\n",
                     meta.step, static_cast<unsigned long long>(meta.data_pos), meta.lr);
     }
 
@@ -135,7 +162,17 @@ int main(int argc, char** argv) {
         aphelion::v0_forward_backward(blas, cfg, weights, grads, scratch,
                                       d_in.data, d_tgt.data, B, T, args.chunk_rows, &loss);
         CUDA_CHECK(cudaDeviceSynchronize());
-        step_adamw_v0(cfg, weights, grads, d_m, d_v, meta.lr, s);
+
+        float gnorm = clip_global_grad_norm(cfg, weights, grads, d_norm_sq, args.max_grad_norm);
+        float cur_lr = wsd_lr(s, end_step, args.warmup_steps, args.decay_steps, meta.lr);
+
+        float* m_ptr = d_m;
+        float* v_ptr = d_v;
+        for_each_v0_param(cfg, weights, grads, [&](float* p, float* gr, int64_t n, float wd) {
+            aphelion::adamw_step(p, m_ptr, v_ptr, gr, n, cur_lr, 0.9f, 0.999f, 1e-8f, wd, s);
+            m_ptr += n;
+            v_ptr += n;
+        });
         CUDA_CHECK(cudaDeviceSynchronize());
 
         meta.step = s;
@@ -144,9 +181,8 @@ int main(int argc, char** argv) {
         if (s == start_step || s % 10 == 0 || s == end_step) {
             double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
             double tok_s = static_cast<double>(s - start_step + 1) * bt / (sec > 1e-6 ? sec : 1e-6);
-            std::printf("[step %4d/%4d] loss=%.6f tok/s=%.0f pos=%llu arena=%zu MiB\n",
-                        s, end_step, loss, tok_s,
-                        static_cast<unsigned long long>(meta.data_pos),
+            std::printf("[step %4d/%4d] loss=%.4f gnorm=%.2f lr=%.2e tok/s=%.0f arena=%zu MiB\n",
+                        s, end_step, loss, gnorm, cur_lr, tok_s,
                         arena.used_bytes() / (1024 * 1024));
         }
     }

@@ -25,6 +25,7 @@ add_library(aphelion_core STATIC
     src/kernels/attention.cu
     src/kernels/loss_chunked.cu
     src/kernels/adamw.cu
+    src/kernels/grad_clip.cu
     src/model/gate_v0.cu
 )
 
