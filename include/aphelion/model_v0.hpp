@@ -3,6 +3,7 @@
 #include "aphelion/arena.hpp"
 #include "aphelion/cuda_utils.hpp"
 #include "aphelion/kernels.hpp"
+#include "aphelion/router_head.hpp"
 #include <cstdint>
 
 namespace aphelion {
@@ -140,12 +141,21 @@ void v0_forward_logits(const BlasContext& blas, const V0Config& cfg,
                        const V0Weights& w, V0Scratch& s,
                        const int32_t* input_tokens, int64_t T,
                        float* host_logits, cudaStream_t stream = nullptr);
-                        
+
 void v0_forward_backward(const BlasContext& blas, const V0Config& cfg,
                          const V0Weights& w, V0Grads& g, V0Scratch& s,
                          const int32_t* input_tokens, const int32_t* target_tokens,
                          int64_t B, int64_t T, int64_t chunk_rows,
                          float* host_loss, cudaStream_t stream = nullptr,
                          bool accum_grads = false);
+
+void v0_router_forward_backward(const BlasContext& blas,
+                                const V0Config& vcfg, const V0Weights& vw, V0Grads& vg, V0Scratch& vs,
+                                const RouterConfig& rcfg, const RouterWeights& rw, RouterGrads& rg, RouterScratch& rs,
+                                const int32_t* input_tokens,
+                                const int32_t* decide_pos, const int32_t* opt_pos,
+                                const int32_t* targets,
+                                int64_t B, int64_t T, int64_t K,
+                                float* host_loss, cudaStream_t stream = nullptr);
 
 } // namespace aphelion

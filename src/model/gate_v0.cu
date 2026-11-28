@@ -43,6 +43,32 @@ __global__ void add_residual_kernel(scalar_t* __restrict__ dst,
     if (i < numel) dst[i] = a[i] + b[i];
 }
 
+__global__ void gather_positions_kernel(scalar_t* __restrict__ out,
+                                        const scalar_t* __restrict__ src,
+                                        const int32_t* __restrict__ pos,
+                                        int64_t B, int64_t K, int64_t T, int64_t D) {
+    int64_t bk = blockIdx.x;
+    if (bk >= B * K) return;
+    int64_t b = bk / K;
+    int64_t t = pos[bk];
+    const scalar_t* s_row = src + (b * T + t) * D;
+    scalar_t* o_row = out + bk * D;
+    for (int64_t d = threadIdx.x; d < D; d += blockDim.x) o_row[d] = s_row[d];
+}
+
+__global__ void scatter_add_positions_kernel(scalar_t* __restrict__ dst,
+                                             const scalar_t* __restrict__ grad,
+                                             const int32_t* __restrict__ pos,
+                                             int64_t B, int64_t K, int64_t T, int64_t D) {
+    int64_t bk = blockIdx.x;
+    if (bk >= B * K) return;
+    int64_t b = bk / K;
+    int64_t t = pos[bk];
+    scalar_t* d_row = dst + (b * T + t) * D;
+    const scalar_t* g_row = grad + bk * D;
+    for (int64_t d = threadIdx.x; d < D; d += blockDim.x) atomicAdd(&d_row[d], g_row[d]);
+}
+
 __global__ void init_normal_kernel(float* __restrict__ dst, int64_t numel,
                                    float std, uint64_t seed) {
     int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -119,6 +145,61 @@ void run_forward_layers(const BlasContext& blas, const V0Config& cfg,
     }
 }
 
+void run_backward_layers(const BlasContext& blas, const V0Config& cfg,
+                         const V0Weights& w, V0Grads& g, V0Scratch& s,
+                         const int32_t* input_tokens, int64_t B, int64_t T,
+                         bool accum_grads, cudaStream_t stream) {
+    int64_t L = cfg.n_layers, D = cfg.d_model, D_ff = cfg.d_ff;
+    int64_t H_q = cfg.n_q_heads, H_kv = cfg.n_kv_heads, D_h = cfg.d_head;
+    int64_t q_dim = H_q * D_h, kv_dim = H_kv * D_h, bt = B * T;
+    unsigned int g_res = static_cast<unsigned int>((bt * D + 255) / 256);
+
+    for (int64_t l = L - 1; l >= 0; --l) {
+        int64_t win = (cfg.swa_period > 0 && (l + 1) % cfg.swa_period == 0) ? 0 : cfg.swa_window;
+        const scalar_t* layer_attn_in = s.saved_attn_in + l * bt * D;
+
+        run_single_layer_forward(blas, cfg, w, s, layer_attn_in, s.x_cur, l, B, T, stream);
+
+        CUDA_CHECK(cudaMemcpyAsync(s.x_next, s.d_x, bt * D * sizeof(float), cudaMemcpyDeviceToDevice, stream));
+        gemm_backward(blas, s.d_swiglu, g.w_down + l * D * D_ff, s.d_x, s.swiglu_out, w.w_down + l * D * D_ff, bt, D, D_ff, accum_grads, stream);
+        swiglu_backward(s.d_gate, s.d_up, s.d_swiglu, s.gate, s.up, bt * D_ff, stream);
+
+        gemm_backward(blas, s.d_norm, g.w_gate + l * D_ff * D, s.d_gate, s.norm_out, w.w_gate + l * D_ff * D, bt, D_ff, D, accum_grads, stream);
+        gemm_backward(blas, s.proj_out, g.w_up + l * D_ff * D, s.d_up, s.norm_out, w.w_up + l * D_ff * D, bt, D_ff, D, accum_grads, stream);
+        add_residual_kernel<<<g_res, 256, 0, stream>>>(s.d_norm, s.d_norm, s.proj_out, bt * D);
+        CUDA_CHECK(cudaGetLastError());
+
+        rmsnorm_backward(s.d_x, g.ffn_norm + l * D, s.d_norm, s.saved_ffn_in, w.ffn_norm + l * D, s.rstd_ln + bt, bt, D, stream);
+        add_residual_kernel<<<g_res, 256, 0, stream>>>(s.d_x, s.d_x, s.x_next, bt * D);
+        CUDA_CHECK(cudaGetLastError());
+
+        CUDA_CHECK(cudaMemcpyAsync(s.x_next, s.d_x, bt * D * sizeof(float), cudaMemcpyDeviceToDevice, stream));
+        gemm_backward(blas, s.d_attn_out, g.wo + l * D * q_dim, s.d_x, s.attn_out, w.wo + l * D * q_dim, bt, D, q_dim, accum_grads, stream);
+        attention_backward(s.d_q, s.d_k, s.d_v, s.delta_buf, s.d_attn_out, s.attn_out, s.q_rot, s.k_rot, s.v_raw,
+                           s.lse, B, T, H_q, H_kv, D_h, cfg.prefix_len, win, stream);
+
+        rmsnorm_forward(s.norm_out, s.rstd_ln, layer_attn_in, w.attn_norm + l * D, bt, D, cfg.rms_eps, stream);
+        rope_qknorm_backward(s.dq_rot, g.q_norm + l * D_h, s.d_q, s.q_raw, w.q_norm + l * D_h, s.rstd_q, B, T, H_q, D_h, cfg.rope_theta, stream);
+        rope_qknorm_backward(s.dk_rot, g.k_norm + l * D_h, s.d_k, s.k_raw, w.k_norm + l * D_h, s.rstd_k, B, T, H_kv, D_h, cfg.rope_theta, stream);
+
+        gemm_backward(blas, s.d_norm, g.wq + l * q_dim * D, s.dq_rot, s.norm_out, w.wq + l * q_dim * D, bt, q_dim, D, accum_grads, stream);
+        gemm_backward(blas, s.proj_out, g.wk + l * kv_dim * D, s.dk_rot, s.norm_out, w.wk + l * kv_dim * D, bt, kv_dim, D, accum_grads, stream);
+        add_residual_kernel<<<g_res, 256, 0, stream>>>(s.d_norm, s.d_norm, s.proj_out, bt * D);
+        CUDA_CHECK(cudaGetLastError());
+
+        gemm_backward(blas, s.swiglu_out, g.wv + l * kv_dim * D, s.d_v, s.norm_out, w.wv + l * kv_dim * D, bt, kv_dim, D, accum_grads, stream);
+        add_residual_kernel<<<g_res, 256, 0, stream>>>(s.d_norm, s.d_norm, s.swiglu_out, bt * D);
+        CUDA_CHECK(cudaGetLastError());
+
+        rmsnorm_backward(s.d_x, g.attn_norm + l * D, s.d_norm, layer_attn_in, w.attn_norm + l * D, s.rstd_ln, bt, D, stream);
+        add_residual_kernel<<<g_res, 256, 0, stream>>>(s.d_x, s.d_x, s.x_next, bt * D);
+        CUDA_CHECK(cudaGetLastError());
+    }
+
+    embed_scatter_grad_kernel<<<static_cast<unsigned int>(bt), 256, 0, stream>>>(g.tok_emb, s.d_x, input_tokens, bt, D);
+    CUDA_CHECK(cudaGetLastError());
+}
+
 } // namespace
 
 size_t V0Weights::total_floats(const V0Config& cfg) const {
@@ -182,7 +263,6 @@ void v0_alloc_scratch(GpuArena& arena, const V0Config& cfg, int64_t B, int64_t T
     int64_t L = cfg.n_layers, D = cfg.d_model, D_ff = cfg.d_ff;
     int64_t q_dim = cfg.n_q_heads * cfg.d_head, kv_dim = cfg.n_kv_heads * cfg.d_head, bt = B * T;
 
-    // 1-layer working scratch (recomputed per layer during backward)
     s.x_cur = arena.alloc<float>({B, T, D}).data;
     s.x_next = arena.alloc<float>({B, T, D}).data;
     s.norm_out = arena.alloc<float>({B, T, D}).data;
@@ -201,7 +281,6 @@ void v0_alloc_scratch(GpuArena& arena, const V0Config& cfg, int64_t B, int64_t T
     s.up = arena.alloc<float>({B, T, D_ff}).data;
     s.swiglu_out = arena.alloc<float>({B, T, D_ff}).data;
 
-    // Only residual stream inputs are stored across all L layers
     s.saved_attn_in = arena.alloc<float>({L, bt, D}).data;
     s.saved_ffn_in = arena.alloc<float>({bt, D}).data;
 
@@ -257,10 +336,7 @@ void v0_forward_backward(const BlasContext& blas, const V0Config& cfg,
                          const int32_t* input_tokens, const int32_t* target_tokens,
                          int64_t B, int64_t T, int64_t chunk_rows,
                          float* host_loss, cudaStream_t stream, bool accum_grads) {
-    int64_t L = cfg.n_layers, D = cfg.d_model, D_ff = cfg.d_ff;
-    int64_t H_q = cfg.n_q_heads, H_kv = cfg.n_kv_heads, D_h = cfg.d_head;
-    int64_t q_dim = H_q * D_h, kv_dim = H_kv * D_h, bt = B * T, vd = cfg.vocab_size * D;
-    unsigned int g_res = static_cast<unsigned int>((bt * D + 255) / 256);
+    int64_t D = cfg.d_model, bt = B * T, vd = cfg.vocab_size * D;
 
     if (!accum_grads) g.zero(cfg, stream);
     run_forward_layers(blas, cfg, w, s, input_tokens, B, T, true, stream);
@@ -274,53 +350,38 @@ void v0_forward_backward(const BlasContext& blas, const V0Config& cfg,
     CUDA_CHECK(cudaMemcpyAsync(host_loss, s.loss_val, sizeof(float), cudaMemcpyDeviceToHost, stream));
     rmsnorm_backward(s.d_x, g.final_norm, s.d_norm, s.x_cur, w.final_norm, s.rstd_ln, bt, D, stream);
 
-    for (int64_t l = L - 1; l >= 0; --l) {
-        int64_t win = (cfg.swa_period > 0 && (l + 1) % cfg.swa_period == 0) ? 0 : cfg.swa_window;
-        const scalar_t* layer_attn_in = s.saved_attn_in + l * bt * D;
+    run_backward_layers(blas, cfg, w, g, s, input_tokens, B, T, accum_grads, stream);
+}
 
-        // Recompute single-layer activations into 1-layer scratch buffers
-        run_single_layer_forward(blas, cfg, w, s, layer_attn_in, s.x_cur, l, B, T, stream);
+void v0_router_forward_backward(const BlasContext& blas,
+                                const V0Config& vcfg, const V0Weights& vw, V0Grads& vg, V0Scratch& vs,
+                                const RouterConfig& rcfg, const RouterWeights& rw, RouterGrads& rg, RouterScratch& rs,
+                                const int32_t* input_tokens,
+                                const int32_t* decide_pos, const int32_t* opt_pos,
+                                const int32_t* targets,
+                                int64_t B, int64_t T, int64_t K,
+                                float* host_loss, cudaStream_t stream) {
+    int64_t D = vcfg.d_model, bt = B * T;
 
-        // FFN backward (s.swiglu_out, s.gate, s.up, s.norm_out, s.saved_ffn_in, rstd_ln+bt are live)
-        CUDA_CHECK(cudaMemcpyAsync(s.x_next, s.d_x, bt * D * sizeof(float), cudaMemcpyDeviceToDevice, stream));
-        gemm_backward(blas, s.d_swiglu, g.w_down + l * D * D_ff, s.d_x, s.swiglu_out, w.w_down + l * D * D_ff, bt, D, D_ff, accum_grads, stream);
-        swiglu_backward(s.d_gate, s.d_up, s.d_swiglu, s.gate, s.up, bt * D_ff, stream);
+    vg.zero(vcfg, stream);
+    run_forward_layers(blas, vcfg, vw, vs, input_tokens, B, T, true, stream);
+    rmsnorm_forward(vs.norm_out, vs.rstd_ln, vs.x_cur, vw.final_norm, bt, D, vcfg.rms_eps, stream);
 
-        gemm_backward(blas, s.d_norm, g.w_gate + l * D_ff * D, s.d_gate, s.norm_out, w.w_gate + l * D_ff * D, bt, D_ff, D, accum_grads, stream);
-        gemm_backward(blas, s.proj_out, g.w_up + l * D_ff * D, s.d_up, s.norm_out, w.w_up + l * D_ff * D, bt, D_ff, D, accum_grads, stream);
-        add_residual_kernel<<<g_res, 256, 0, stream>>>(s.d_norm, s.d_norm, s.proj_out, bt * D);
-        CUDA_CHECK(cudaGetLastError());
-
-        rmsnorm_backward(s.d_x, g.ffn_norm + l * D, s.d_norm, s.saved_ffn_in, w.ffn_norm + l * D, s.rstd_ln + bt, bt, D, stream);
-        add_residual_kernel<<<g_res, 256, 0, stream>>>(s.d_x, s.d_x, s.x_next, bt * D);
-        CUDA_CHECK(cudaGetLastError());
-
-        // Attention backward (s.attn_out, s.q_rot, s.k_rot, s.v_raw, s.q_raw, s.k_raw, s.lse, s.rstd_q/k are live)
-        CUDA_CHECK(cudaMemcpyAsync(s.x_next, s.d_x, bt * D * sizeof(float), cudaMemcpyDeviceToDevice, stream));
-        gemm_backward(blas, s.d_attn_out, g.wo + l * D * q_dim, s.d_x, s.attn_out, w.wo + l * D * q_dim, bt, D, q_dim, accum_grads, stream);
-        attention_backward(s.d_q, s.d_k, s.d_v, s.delta_buf, s.d_attn_out, s.attn_out, s.q_rot, s.k_rot, s.v_raw,
-                           s.lse, B, T, H_q, H_kv, D_h, cfg.prefix_len, win, stream);
-
-        rmsnorm_forward(s.norm_out, s.rstd_ln, layer_attn_in, w.attn_norm + l * D, bt, D, cfg.rms_eps, stream);
-        rope_qknorm_backward(s.dq_rot, g.q_norm + l * D_h, s.d_q, s.q_raw, w.q_norm + l * D_h, s.rstd_q, B, T, H_q, D_h, cfg.rope_theta, stream);
-        rope_qknorm_backward(s.dk_rot, g.k_norm + l * D_h, s.d_k, s.k_raw, w.k_norm + l * D_h, s.rstd_k, B, T, H_kv, D_h, cfg.rope_theta, stream);
-
-        gemm_backward(blas, s.d_norm, g.wq + l * q_dim * D, s.dq_rot, s.norm_out, w.wq + l * q_dim * D, bt, q_dim, D, accum_grads, stream);
-        gemm_backward(blas, s.proj_out, g.wk + l * kv_dim * D, s.dk_rot, s.norm_out, w.wk + l * kv_dim * D, bt, kv_dim, D, accum_grads, stream);
-        add_residual_kernel<<<g_res, 256, 0, stream>>>(s.d_norm, s.d_norm, s.proj_out, bt * D);
-        CUDA_CHECK(cudaGetLastError());
-
-        gemm_backward(blas, s.swiglu_out, g.wv + l * kv_dim * D, s.d_v, s.norm_out, w.wv + l * kv_dim * D, bt, kv_dim, D, accum_grads, stream);
-        add_residual_kernel<<<g_res, 256, 0, stream>>>(s.d_norm, s.d_norm, s.swiglu_out, bt * D);
-        CUDA_CHECK(cudaGetLastError());
-
-        rmsnorm_backward(s.d_x, g.attn_norm + l * D, s.d_norm, layer_attn_in, w.attn_norm + l * D, s.rstd_ln, bt, D, stream);
-        add_residual_kernel<<<g_res, 256, 0, stream>>>(s.d_x, s.d_x, s.x_next, bt * D);
-        CUDA_CHECK(cudaGetLastError());
-    }
-
-    embed_scatter_grad_kernel<<<static_cast<unsigned int>(bt), 256, 0, stream>>>(g.tok_emb, s.d_x, input_tokens, bt, D);
+    scalar_t* q_state_buf = vs.d_x;
+    scalar_t* opt_embs_buf = vs.d_norm;
+    gather_positions_kernel<<<static_cast<unsigned int>(B), 256, 0, stream>>>(q_state_buf, vs.norm_out, decide_pos, B, 1, T, D);
+    gather_positions_kernel<<<static_cast<unsigned int>(B * K), 256, 0, stream>>>(opt_embs_buf, vs.norm_out, opt_pos, B, K, T, D);
     CUDA_CHECK(cudaGetLastError());
+
+    router_forward_backward(blas, rcfg, rw, rg, rs, q_state_buf, opt_embs_buf, targets, B, K, host_loss, stream);
+
+    CUDA_CHECK(cudaMemsetAsync(vs.d_norm, 0, bt * D * sizeof(float), stream));
+    scatter_add_positions_kernel<<<static_cast<unsigned int>(B), 256, 0, stream>>>(vs.d_norm, rs.d_q_state, decide_pos, B, 1, T, D);
+    scatter_add_positions_kernel<<<static_cast<unsigned int>(B * K), 256, 0, stream>>>(vs.d_norm, rs.d_x, opt_pos, B, K, T, D);
+    CUDA_CHECK(cudaGetLastError());
+
+    rmsnorm_backward(vs.d_x, vg.final_norm, vs.d_norm, vs.x_cur, vw.final_norm, vs.rstd_ln, bt, D, stream);
+    run_backward_layers(blas, vcfg, vw, vg, vs, input_tokens, B, T, false, stream);
 }
 
 } // namespace aphelion
