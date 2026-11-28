@@ -79,10 +79,10 @@ void adamw_step(float* param, float* m, float* v, const float* grad,
                 float eps, float weight_decay, int step,
                 cudaStream_t stream = nullptr);
 
-} // namespace aphelion
-
 void grad_norm_sq_accum(float* d_norm_sq, const float* grad, int64_t numel,
                         cudaStream_t stream = nullptr);
 
 void grad_scale(float* grad, int64_t numel, float scale,
                 cudaStream_t stream = nullptr);
+
+} // namespace aphelion
