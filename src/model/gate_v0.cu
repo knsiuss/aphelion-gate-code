@@ -29,11 +29,11 @@ __global__ void embed_scatter_grad_kernel(float* __restrict__ d_tok_emb,
     for (int64_t d = threadIdx.x; d < D; d += blockDim.x) atomicAdd(&emb_grad[d], to_f32(dx_row[d]));
 }
 
-__global__ void accum_f32_from_scalar_kernel(float* __restrict__ dst,
-                                             const scalar_t* __restrict__ src,
-                                             int64_t numel) {
+__global__ void accum_f32_kernel(float* __restrict__ dst,
+                                 const float* __restrict__ src,
+                                 int64_t numel) {
     int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (i < numel) dst[i] += to_f32(src[i]);
+    if (i < numel) dst[i] += src[i];
 }
 
 __global__ void add_residual_kernel(scalar_t* __restrict__ dst,
@@ -373,8 +373,8 @@ void v0_alloc_scratch(GpuArena& arena, const V0Config& cfg, int64_t B, int64_t T
     s.d_swiglu = arena.alloc<scalar_t>({B, T, D_ff}).data;
     s.delta_buf = arena.alloc<float>({B * cfg.n_q_heads * T}).data;
     s.ce_logits = arena.alloc<scalar_t>({chunk_rows * cfg.vocab_size}).data;
-    s.d_w_emb_tmp = arena.alloc<scalar_t>({cfg.vocab_size * D}).data;
-    s.d_w_emb_acc = arena.alloc<scalar_t>({cfg.vocab_size * D}).data;
+    s.d_w_emb_tmp = arena.alloc<float>({cfg.vocab_size * D}).data;
+    s.d_w_emb_acc = arena.alloc<float>({cfg.vocab_size * D}).data;
     s.logits_f32 = arena.alloc<float>({cfg.vocab_size}).data;
     s.loss_val = arena.alloc<float>({1}).data;
 }
@@ -424,7 +424,7 @@ void v0_forward_backward(const BlasContext& blas, const V0Config& cfg,
     chunked_ce_forward_backward(blas, s.loss_val, s.d_norm, s.d_w_emb_acc, s.ce_logits,
                                 s.d_w_emb_tmp, s.norm_out, w.cw.tok_emb, target_tokens,
                                 bt, D, cfg.vocab_size, chunk_rows, stream);
-    accum_f32_from_scalar_kernel<<<static_cast<unsigned int>((vd + 255) / 256), 256, 0, stream>>>(g.tok_emb, s.d_w_emb_acc, vd);
+    accum_f32_kernel<<<static_cast<unsigned int>((vd + 255) / 256), 256, 0, stream>>>(g.tok_emb, s.d_w_emb_acc, vd);
     CUDA_CHECK(cudaGetLastError());
     CUDA_CHECK(cudaMemcpyAsync(host_loss, s.loss_val, sizeof(float), cudaMemcpyDeviceToHost, stream));
     rmsnorm_backward(s.d_x, g.final_norm, s.d_norm, s.x_cur, w.cw.final_norm, s.rstd_ln, bt, D, stream);

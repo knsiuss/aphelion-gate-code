@@ -150,8 +150,8 @@ struct V0Scratch {
     scalar_t* d_swiglu = nullptr;
     float* delta_buf = nullptr;
     scalar_t* ce_logits = nullptr;
-    scalar_t* d_w_emb_tmp = nullptr;
-    scalar_t* d_w_emb_acc = nullptr;
+    float* d_w_emb_tmp = nullptr;
+    float* d_w_emb_acc = nullptr;
     float* logits_f32 = nullptr; // staging for the host logits copy, f32 in every build
     float* loss_val = nullptr;
 };

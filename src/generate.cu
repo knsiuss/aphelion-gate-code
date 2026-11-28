@@ -89,6 +89,7 @@ int main(int argc, char** argv) {
     float* d_v = arena.alloc<float>({n_params}).data;
     aphelion::TrainStateMeta meta{};
     aphelion::load_checkpoint(ckpt_path, cfg, w, d_m, d_v, meta);
+    aphelion::v0_sync_compute_weights(cfg, w);
 
     auto d_in = arena.alloc<int32_t>({max_t});
     aphelion::V0Scratch s;

@@ -102,26 +102,24 @@ __global__ void ce_loss_and_dlogits_kernel(scalar_t* __restrict__ logits,
     }
 }
 
-__global__ void accum_d_w_kernel(scalar_t* __restrict__ dst,
-                                 const scalar_t* __restrict__ add,
+__global__ void accum_d_w_kernel(float* __restrict__ dst,
+                                 const float* __restrict__ add,
                                  int64_t numel) {
     int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (i < numel) {
-        dst[i] = from_f32<scalar_t>(to_f32(dst[i]) + to_f32(add[i]));
-    }
+    if (i < numel) dst[i] += add[i];
 }
 
 } // namespace
 
 void chunked_ce_forward_backward(const BlasContext& ctx, float* loss_out,
-                                 scalar_t* d_h, scalar_t* d_w_emb,
-                                 scalar_t* logits_scratch, scalar_t* d_w_scratch,
+                                 scalar_t* d_h, float* d_w_emb,
+                                 scalar_t* logits_scratch, float* d_w_scratch,
                                  const scalar_t* h, const scalar_t* w_emb,
                                  const int32_t* targets, int64_t N, int64_t D,
                                  int64_t V, int64_t chunk_rows,
                                  cudaStream_t stream) {
     CUDA_CHECK(cudaMemsetAsync(loss_out, 0, sizeof(float), stream));
-    CUDA_CHECK(cudaMemsetAsync(d_w_emb, 0, static_cast<size_t>(V * D) * sizeof(scalar_t), stream));
+    CUDA_CHECK(cudaMemsetAsync(d_w_emb, 0, static_cast<size_t>(V * D) * sizeof(float), stream));
 
     float inv_n = 1.0f / static_cast<float>(N);
     unsigned int dw_grid = static_cast<unsigned int>((V * D + 255) / 256);

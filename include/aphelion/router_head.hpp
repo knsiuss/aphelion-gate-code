@@ -3,6 +3,7 @@
 #include "aphelion/arena.hpp"
 #include "aphelion/cuda_utils.hpp"
 #include "aphelion/kernels.hpp"
+#include "aphelion/precision.hpp"
 #include <cstdint>
 
 namespace aphelion {
@@ -14,6 +15,22 @@ struct RouterConfig {
     int64_t n_heads  = 4;
     int64_t d_head   = 64;
     float   rms_eps  = 1e-6f;
+};
+
+struct RouterComputeWeights {
+    scalar_t* attn_norm = nullptr;
+    scalar_t* wq = nullptr;
+    scalar_t* wk = nullptr;
+    scalar_t* wv = nullptr;
+    scalar_t* wo = nullptr;
+    scalar_t* ffn_norm = nullptr;
+    scalar_t* w_gate = nullptr;
+    scalar_t* w_up = nullptr;
+    scalar_t* w_down = nullptr;
+    scalar_t* ptr_q_norm = nullptr;
+    scalar_t* ptr_k_norm = nullptr;
+    scalar_t* w_ptr_q = nullptr;
+    scalar_t* w_ptr_k = nullptr;
 };
 
 struct RouterWeights {
@@ -31,8 +48,18 @@ struct RouterWeights {
     float* w_ptr_q = nullptr;
     float* w_ptr_k = nullptr;
 
+    // Compute view of the master weights: typed aliases in FP32, dedicated
+    // BF16 shadows that need a router_sync_compute_weights() after every update.
+    RouterComputeWeights cw;
+
     size_t total_floats(const RouterConfig& cfg) const;
 };
+
+void router_alloc_compute_weights(GpuArena& arena, const RouterConfig& cfg,
+                                  const RouterWeights& master, RouterComputeWeights& cw);
+
+void router_sync_compute_weights(const RouterConfig& cfg, const RouterWeights& master,
+                                 RouterComputeWeights& cw, cudaStream_t stream = nullptr);
 
 struct RouterGrads {
     float* attn_norm = nullptr;

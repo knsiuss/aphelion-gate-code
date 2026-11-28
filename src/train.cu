@@ -178,6 +178,7 @@ int main(int argc, char** argv) {
     aphelion::TrainStateMeta meta{0, 42, args.lr, n_params, 0};
     if (!args.ckpt_in.empty()) {
         aphelion::load_checkpoint(args.ckpt_in, cfg, weights, d_m, d_v, meta);
+        aphelion::v0_sync_compute_weights(cfg, weights);
         if (use_shard) loader.seek(meta.data_pos);
         std::printf("[RESUME] step=%d data_pos=%llu max_lr=%.2e\n",
                     meta.step, static_cast<unsigned long long>(meta.data_pos), meta.lr);
@@ -230,6 +231,7 @@ int main(int argc, char** argv) {
             m_ptr += n;
             v_ptr += n;
         });
+        aphelion::v0_sync_compute_weights(cfg, weights);
 
         meta.step = s;
         if (use_shard) meta.data_pos = loader.position();

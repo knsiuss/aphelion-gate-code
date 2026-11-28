@@ -12,12 +12,14 @@ constexpr cudaDataType_t kDataType = kUseBf16 ? CUDA_R_16BF : CUDA_R_32F;
 struct GemmKey {
     int op_a;
     int op_b;
+    int c_type;
     int64_t m, n, k;
     int64_t lda, ldb, ldc;
 
     bool operator==(const GemmKey& o) const {
-        return op_a == o.op_a && op_b == o.op_b && m == o.m && n == o.n &&
-               k == o.k && lda == o.lda && ldb == o.ldb && ldc == o.ldc;
+        return op_a == o.op_a && op_b == o.op_b && c_type == o.c_type &&
+               m == o.m && n == o.n && k == o.k &&
+               lda == o.lda && ldb == o.ldb && ldc == o.ldc;
     }
 };
 
@@ -27,6 +29,7 @@ struct GemmKeyHash {
         auto mix = [&](int64_t v) {
             h ^= static_cast<uint64_t>(v) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
         };
+        mix(k.c_type);
         mix(k.m); mix(k.n); mix(k.k);
         mix(k.lda); mix(k.ldb); mix(k.ldc);
         return static_cast<size_t>(h);
@@ -50,9 +53,11 @@ struct BlasPlanCache {
 namespace {
 
 const GemmPlan& get_or_create_plan(const BlasContext& ctx, cublasOperation_t op_a,
-                                   cublasOperation_t op_b, int64_t m, int64_t n,
+                                   cublasOperation_t op_b, cudaDataType_t c_type,
+                                   int64_t m, int64_t n,
                                    int64_t k, int64_t lda, int64_t ldb, int64_t ldc) {
-    GemmKey key{static_cast<int>(op_a), static_cast<int>(op_b), m, n, k, lda, ldb, ldc};
+    GemmKey key{static_cast<int>(op_a), static_cast<int>(op_b), static_cast<int>(c_type),
+                m, n, k, lda, ldb, ldc};
     auto& map = ctx.cache->plans;
     auto it = map.find(key);
     if (it != map.end()) return it->second;
@@ -71,7 +76,7 @@ const GemmPlan& get_or_create_plan(const BlasContext& ctx, cublasOperation_t op_
 
     CUBLAS_CHECK(cublasLtMatrixLayoutCreate(&plan.a_desc, kDataType, a_rows, a_cols, lda));
     CUBLAS_CHECK(cublasLtMatrixLayoutCreate(&plan.b_desc, kDataType, b_rows, b_cols, ldb));
-    CUBLAS_CHECK(cublasLtMatrixLayoutCreate(&plan.c_desc, kDataType, m, n, ldc));
+    CUBLAS_CHECK(cublasLtMatrixLayoutCreate(&plan.c_desc, c_type, m, n, ldc));
 
     cublasLtMatmulPreference_t pref = nullptr;
     CUBLAS_CHECK(cublasLtMatmulPreferenceCreate(&pref));
@@ -101,8 +106,9 @@ const GemmPlan& get_or_create_plan(const BlasContext& ctx, cublasOperation_t op_
 void lt_matmul(const BlasContext& ctx, cublasOperation_t op_a,
                cublasOperation_t op_b, int64_t m, int64_t n, int64_t k,
                const scalar_t* a, int64_t lda, const scalar_t* b, int64_t ldb,
-               scalar_t* c, int64_t ldc, float beta, cudaStream_t stream) {
-    const GemmPlan& plan = get_or_create_plan(ctx, op_a, op_b, m, n, k, lda, ldb, ldc);
+               void* c, int64_t ldc, cudaDataType_t c_type, float beta,
+               cudaStream_t stream) {
+    const GemmPlan& plan = get_or_create_plan(ctx, op_a, op_b, c_type, m, n, k, lda, ldb, ldc);
     float alpha = 1.0f;
     CUBLAS_CHECK(cublasLtMatmul(
         ctx.handle, plan.op_desc, &alpha, a, plan.a_desc, b, plan.b_desc,
@@ -139,19 +145,21 @@ void BlasContext::destroy() {
 void gemm_forward(const BlasContext& ctx, scalar_t* y, const scalar_t* x,
                   const scalar_t* w, int64_t M, int64_t N, int64_t K,
                   cudaStream_t stream) {
-    lt_matmul(ctx, CUBLAS_OP_T, CUBLAS_OP_N, N, M, K, w, K, x, K, y, N, 0.0f, stream);
+    lt_matmul(ctx, CUBLAS_OP_T, CUBLAS_OP_N, N, M, K, w, K, x, K, y, N, kDataType, 0.0f, stream);
 }
 
-void gemm_backward(const BlasContext& ctx, scalar_t* dx, scalar_t* dw,
+void gemm_backward(const BlasContext& ctx, scalar_t* dx, float* dw,
                    const scalar_t* dy, const scalar_t* x, const scalar_t* w,
                    int64_t M, int64_t N, int64_t K, bool accum_dw,
                    cudaStream_t stream) {
     if (dx != nullptr) {
-        lt_matmul(ctx, CUBLAS_OP_N, CUBLAS_OP_N, K, M, N, w, K, dy, N, dx, K, 0.0f, stream);
+        lt_matmul(ctx, CUBLAS_OP_N, CUBLAS_OP_N, K, M, N, w, K, dy, N, dx, K, kDataType, 0.0f, stream);
     }
     if (dw != nullptr) {
+        // Weight grads stay FP32: BF16 inputs with a 32F accumulator and a 32F
+        // output is native on SM 80+, and vocab-sized grads need the range.
         float beta = accum_dw ? 1.0f : 0.0f;
-        lt_matmul(ctx, CUBLAS_OP_N, CUBLAS_OP_T, K, N, M, x, K, dy, N, dw, K, beta, stream);
+        lt_matmul(ctx, CUBLAS_OP_N, CUBLAS_OP_T, K, N, M, x, K, dy, N, dw, K, CUDA_R_32F, beta, stream);
     }
 }
 

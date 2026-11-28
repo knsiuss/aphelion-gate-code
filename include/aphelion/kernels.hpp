@@ -32,7 +32,7 @@ void gemm_forward(const BlasContext& ctx, scalar_t* y, const scalar_t* x,
                   const scalar_t* w, int64_t M, int64_t N, int64_t K,
                   cudaStream_t stream = nullptr);
 
-void gemm_backward(const BlasContext& ctx, scalar_t* dx, scalar_t* dw,
+void gemm_backward(const BlasContext& ctx, scalar_t* dx, float* dw,
                    const scalar_t* dy, const scalar_t* x, const scalar_t* w,
                    int64_t M, int64_t N, int64_t K, bool accum_dw = false,
                    cudaStream_t stream = nullptr);
@@ -67,8 +67,8 @@ void attention_backward(scalar_t* dq, scalar_t* dk, scalar_t* dv, float* delta_b
                         cudaStream_t stream = nullptr);
 
 void chunked_ce_forward_backward(const BlasContext& ctx, float* loss_out,
-                                 scalar_t* d_h, scalar_t* d_w_emb,
-                                 scalar_t* logits_scratch, scalar_t* d_w_scratch,
+                                 scalar_t* d_h, float* d_w_emb,
+                                 scalar_t* logits_scratch, float* d_w_scratch,
                                  const scalar_t* h, const scalar_t* w_emb,
                                  const int32_t* targets, int64_t N, int64_t D,
                                  int64_t V, int64_t chunk_rows,
