@@ -26,6 +26,7 @@ add_library(aphelion_core STATIC
     src/kernels/loss_chunked.cu
     src/kernels/adamw.cu
     src/kernels/grad_clip.cu
+    src/kernels/cast.cu
     src/model/gate_v0.cu
     src/model/router_head.cu
 )
