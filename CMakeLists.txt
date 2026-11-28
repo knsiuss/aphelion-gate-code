@@ -56,3 +56,6 @@ target_link_libraries(aphelion_train PRIVATE aphelion_core)
 
 add_executable(aphelion_generate src/generate.cu)
 target_link_libraries(aphelion_generate PRIVATE aphelion_core)
+
+add_executable(test_equivariance tests/test_equivariance.cu)
+target_link_libraries(test_equivariance PRIVATE aphelion_core)
