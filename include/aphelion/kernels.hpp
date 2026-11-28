@@ -8,10 +8,13 @@
 
 namespace aphelion {
 
+struct BlasPlanCache;
+
 struct BlasContext {
     cublasLtHandle_t handle = nullptr;
     void* workspace = nullptr;
     size_t workspace_bytes = 0;
+    BlasPlanCache* cache = nullptr;
 
     void init(void* workspace_ptr, size_t bytes);
     void destroy();
@@ -62,7 +65,6 @@ void attention_backward(scalar_t* dq, scalar_t* dk, scalar_t* dv, float* delta_b
                         int64_t B, int64_t T, int64_t H_q, int64_t H_kv, int64_t D,
                         int64_t prefix_len, cudaStream_t stream = nullptr);
 
-// logits_scratch: [chunk_rows, V]; d_w_scratch: [V, D]; loss_out: [1]
 void chunked_ce_forward_backward(const BlasContext& ctx, float* loss_out,
                                  scalar_t* d_h, scalar_t* d_w_emb,
                                  scalar_t* logits_scratch, scalar_t* d_w_scratch,
