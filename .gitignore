@@ -1,0 +1,43 @@
+# Build output
+build/
+cmake-build-*/
+CMakeFiles/
+CMakeCache.txt
+cmake_install.cmake
+Makefile
+*.o
+*.obj
+*.a
+*.lib
+*.so
+*.dll
+*.exe
+
+# CUDA artifacts
+*.cubin
+*.fatbin
+*.ptx
+
+# Data and checkpoints (regenerate via data/ and tests/gen_oracle.py)
+*.bin
+*.dbin
+*.pt
+*.safetensors
+data/raw/
+data/tokenized/
+checkpoints/
+
+# Python
+__pycache__/
+*.py[cod]
+.ipynb_checkpoints/
+.venv/
+
+# Internal engineering SOP: kept local, never published
+/rules.md
+
+# Editor and OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

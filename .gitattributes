@@ -1,0 +1,17 @@
+# Normalize to LF: code is authored on Windows, compiled on Linux (Kaggle/Colab)
+* text=auto eol=lf
+
+*.cu   text
+*.cuh  text
+*.cpp  text
+*.hpp  text
+*.h    text
+*.py   text
+*.md   text
+*.txt  text
+*.ipynb text
+*.sh   text eol=lf
+
+*.bin   binary
+*.dbin  binary
+*.pt    binary
