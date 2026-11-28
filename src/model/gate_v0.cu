@@ -258,6 +258,55 @@ void v0_init_weights_and_grads(GpuArena& arena, const V0Config& cfg, V0Weights& 
     launch_init_normal(w.w_up, L * D_ff * D, base_std, 107); launch_init_normal(w.w_down, L * D * D_ff, res_std, 108);
 }
 
+void v0_alloc_compute_weights(GpuArena& arena, const V0Config& cfg,
+                              const V0Weights& master, V0ComputeWeights& cw) {
+    if constexpr (!kUseBf16) {
+        cw.tok_emb = master.tok_emb; cw.final_norm = master.final_norm;
+        cw.attn_norm = master.attn_norm; cw.wq = master.wq;
+        cw.wk = master.wk; cw.wv = master.wv; cw.wo = master.wo;
+        cw.q_norm = master.q_norm; cw.k_norm = master.k_norm;
+        cw.ffn_norm = master.ffn_norm; cw.w_gate = master.w_gate;
+        cw.w_up = master.w_up; cw.w_down = master.w_down;
+    } else {
+        int64_t L = cfg.n_layers, D = cfg.d_model, D_ff = cfg.d_ff;
+        int64_t q_dim = cfg.n_q_heads * cfg.d_head, kv_dim = cfg.n_kv_heads * cfg.d_head;
+        cw.tok_emb = arena.alloc<scalar_t>({cfg.vocab_size, D}).data;
+        cw.final_norm = arena.alloc<scalar_t>({D}).data;
+        cw.attn_norm = arena.alloc<scalar_t>({L, D}).data;
+        cw.wq = arena.alloc<scalar_t>({L, q_dim, D}).data;
+        cw.wk = arena.alloc<scalar_t>({L, kv_dim, D}).data;
+        cw.wv = arena.alloc<scalar_t>({L, kv_dim, D}).data;
+        cw.wo = arena.alloc<scalar_t>({L, D, q_dim}).data;
+        cw.q_norm = arena.alloc<scalar_t>({L, cfg.d_head}).data;
+        cw.k_norm = arena.alloc<scalar_t>({L, cfg.d_head}).data;
+        cw.ffn_norm = arena.alloc<scalar_t>({L, D}).data;
+        cw.w_gate = arena.alloc<scalar_t>({L, D_ff, D}).data;
+        cw.w_up = arena.alloc<scalar_t>({L, D_ff, D}).data;
+        cw.w_down = arena.alloc<scalar_t>({L, D, D_ff}).data;
+        v0_sync_compute_weights(cfg, master, cw);
+    }
+}
+
+void v0_sync_compute_weights(const V0Config& cfg, const V0Weights& master,
+                             V0ComputeWeights& cw, cudaStream_t stream) {
+    if constexpr (!kUseBf16) return;
+    int64_t L = cfg.n_layers, D = cfg.d_model, D_ff = cfg.d_ff;
+    int64_t q_dim = cfg.n_q_heads * cfg.d_head, kv_dim = cfg.n_kv_heads * cfg.d_head;
+    cast_f32_to_scalar(cw.tok_emb, master.tok_emb, cfg.vocab_size * D, stream);
+    cast_f32_to_scalar(cw.final_norm, master.final_norm, D, stream);
+    cast_f32_to_scalar(cw.attn_norm, master.attn_norm, L * D, stream);
+    cast_f32_to_scalar(cw.wq, master.wq, L * q_dim * D, stream);
+    cast_f32_to_scalar(cw.wk, master.wk, L * kv_dim * D, stream);
+    cast_f32_to_scalar(cw.wv, master.wv, L * kv_dim * D, stream);
+    cast_f32_to_scalar(cw.wo, master.wo, L * D * q_dim, stream);
+    cast_f32_to_scalar(cw.q_norm, master.q_norm, L * cfg.d_head, stream);
+    cast_f32_to_scalar(cw.k_norm, master.k_norm, L * cfg.d_head, stream);
+    cast_f32_to_scalar(cw.ffn_norm, master.ffn_norm, L * D, stream);
+    cast_f32_to_scalar(cw.w_gate, master.w_gate, L * D_ff * D, stream);
+    cast_f32_to_scalar(cw.w_up, master.w_up, L * D_ff * D, stream);
+    cast_f32_to_scalar(cw.w_down, master.w_down, L * D * D_ff, stream);
+}
+
 void v0_alloc_scratch(GpuArena& arena, const V0Config& cfg, int64_t B, int64_t T,
                       int64_t chunk_rows, V0Scratch& s) {
     int64_t L = cfg.n_layers, D = cfg.d_model, D_ff = cfg.d_ff;

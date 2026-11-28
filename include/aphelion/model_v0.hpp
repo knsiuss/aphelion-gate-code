@@ -3,6 +3,7 @@
 #include "aphelion/arena.hpp"
 #include "aphelion/cuda_utils.hpp"
 #include "aphelion/kernels.hpp"
+#include "aphelion/precision.hpp"
 #include "aphelion/router_head.hpp"
 #include <cstdint>
 
@@ -60,6 +61,28 @@ struct V0Weights {
 
     size_t total_floats(const V0Config& cfg) const;
 };
+
+struct V0ComputeWeights {
+    scalar_t* tok_emb = nullptr;
+    scalar_t* final_norm = nullptr;
+    scalar_t* attn_norm = nullptr;
+    scalar_t* wq = nullptr;
+    scalar_t* wk = nullptr;
+    scalar_t* wv = nullptr;
+    scalar_t* wo = nullptr;
+    scalar_t* q_norm = nullptr;
+    scalar_t* k_norm = nullptr;
+    scalar_t* ffn_norm = nullptr;
+    scalar_t* w_gate = nullptr;
+    scalar_t* w_up = nullptr;
+    scalar_t* w_down = nullptr;
+};
+
+void v0_alloc_compute_weights(GpuArena& arena, const V0Config& cfg,
+                              const V0Weights& master, V0ComputeWeights& cw);
+
+void v0_sync_compute_weights(const V0Config& cfg, const V0Weights& master,
+                             V0ComputeWeights& cw, cudaStream_t stream = nullptr);
 
 struct V0Grads {
     float* tok_emb = nullptr;
