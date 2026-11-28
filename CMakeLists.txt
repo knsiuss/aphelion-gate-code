@@ -16,6 +16,7 @@ find_package(CUDAToolkit REQUIRED)
 
 add_library(aphelion_core STATIC
     src/core/arena.cu
+    src/core/checkpoint.cpp
     src/kernels/rmsnorm.cu
     src/kernels/gemm.cu
     src/kernels/swiglu.cu
@@ -41,5 +42,5 @@ target_compile_options(aphelion_core PRIVATE
 add_executable(test_parity tests/test_parity.cu)
 target_link_libraries(test_parity PRIVATE aphelion_core)
 
-add_executable(aphelion_train src/train.cu)
-target_link_libraries(aphelion_train PRIVATE aphelion_core)
+add_executable(test_determinism tests/test_determinism.cu)
+target_link_libraries(test_determinism PRIVATE aphelion_core)
