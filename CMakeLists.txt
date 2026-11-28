@@ -48,3 +48,6 @@ target_link_libraries(test_determinism PRIVATE aphelion_core)
 
 add_executable(test_dataloader tests/test_dataloader.cpp)
 target_link_libraries(test_dataloader PRIVATE aphelion_core)
+
+add_executable(aphelion_train src/train.cu)
+target_link_libraries(aphelion_train PRIVATE aphelion_core)
