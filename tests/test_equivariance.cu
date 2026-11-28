@@ -1,6 +1,7 @@
 #include "aphelion/arena.hpp"
 #include "aphelion/cuda_utils.hpp"
 #include "aphelion/kernels.hpp"
+#include "aphelion/precision.hpp"
 #include "aphelion/router_head.hpp"
 #include <cmath>
 #include <cstdio>
@@ -52,15 +53,22 @@ int main() {
         }
     }
 
-    auto d_q = arena.alloc<float>({B, D});
-    auto d_opts = arena.alloc<float>({B, K, D});
-    auto d_opts_perm = arena.alloc<float>({B, K, D});
+    auto d_q_f32 = arena.alloc<float>({B, D});
+    auto d_opts_f32 = arena.alloc<float>({B, K, D});
+    auto d_opts_perm_f32 = arena.alloc<float>({B, K, D});
+    auto d_q = arena.alloc<aphelion::scalar_t>({B, D});
+    auto d_opts = arena.alloc<aphelion::scalar_t>({B, K, D});
+    auto d_opts_perm = arena.alloc<aphelion::scalar_t>({B, K, D});
     auto d_tgt = arena.alloc<int32_t>({B});
-    CUDA_CHECK(cudaMemcpy(d_q.data, h_q.data(), d_q.nbytes(), cudaMemcpyHostToDevice));
-    CUDA_CHECK(cudaMemcpy(d_opts.data, h_opts.data(), d_opts.nbytes(), cudaMemcpyHostToDevice));
-    CUDA_CHECK(cudaMemcpy(d_opts_perm.data, h_opts_perm.data(), d_opts_perm.nbytes(), cudaMemcpyHostToDevice));
 
-    // 1. Test exact permutation equivariance
+    CUDA_CHECK(cudaMemcpy(d_q_f32.data, h_q.data(), d_q_f32.nbytes(), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_opts_f32.data, h_opts.data(), d_opts_f32.nbytes(), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_opts_perm_f32.data, h_opts_perm.data(), d_opts_perm_f32.nbytes(), cudaMemcpyHostToDevice));
+    aphelion::cast_f32_to_scalar(d_q.data, d_q_f32.data, B * D);
+    aphelion::cast_f32_to_scalar(d_opts.data, d_opts_f32.data, B * K * D);
+    aphelion::cast_f32_to_scalar(d_opts_perm.data, d_opts_perm_f32.data, B * K * D);
+
+    // 1. Test permutation equivariance
     std::vector<float> l_orig(B * K), l_perm(B * K);
     aphelion::router_forward(blas, cfg, w, s, d_q.data, d_opts.data, B, K);
     CUDA_CHECK(cudaMemcpy(l_orig.data(), s.logits, B * K * sizeof(float), cudaMemcpyDeviceToHost));
@@ -74,9 +82,10 @@ int main() {
             max_diff = std::fmax(max_diff, std::fabs(l_perm[b * K + k] - l_orig[b * K + perm[k]]));
         }
     }
+    float tol = aphelion::kUseBf16 ? 1e-2f : 1e-5f;
     std::printf("[%s] Permutation equivariance max_diff = %.3e\n",
-                (max_diff < 1e-5f ? "PASS" : "FAIL"), max_diff);
-    if (max_diff >= 1e-5f) return EXIT_FAILURE;
+                (max_diff < tol ? "PASS" : "FAIL"), max_diff);
+    if (max_diff >= tol) return EXIT_FAILURE;
 
     // 2. Test routing training convergence (backward + AdamW)
     std::vector<int32_t> h_tgt = {3, 6, 1, 5};
@@ -93,6 +102,7 @@ int main() {
             aphelion::adamw_step(p, mp, vp, gr, n, 3e-3f, 0.9f, 0.999f, 1e-8f, 0.0f, step);
             mp += n; vp += n;
         });
+        aphelion::router_sync_compute_weights(cfg, w);
     }
     std::printf("[%s] Router train convergence: loss %.4f -> %.4f\n",
                 (lossN < 0.05f ? "PASS" : "FAIL"), loss0, lossN);
