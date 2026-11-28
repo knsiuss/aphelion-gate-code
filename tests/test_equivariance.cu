@@ -82,7 +82,7 @@ int main() {
     std::vector<int32_t> h_tgt = {3, 6, 1, 5};
     CUDA_CHECK(cudaMemcpy(d_tgt.data, h_tgt.data(), d_tgt.nbytes(), cudaMemcpyHostToDevice));
     float loss0 = 0.0f, lossN = 0.0f;
-    for (int step = 1; step <= 40; ++step) {
+    for (int step = 1; step <= 120; ++step) {
         float loss = 0.0f;
         aphelion::router_forward_backward(blas, cfg, w, g, s, d_q.data, d_opts.data, d_tgt.data, B, K, &loss);
         CUDA_CHECK(cudaDeviceSynchronize());
