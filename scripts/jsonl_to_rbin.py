@@ -57,10 +57,11 @@ def convert_jsonl_to_rbin(
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Convert JSONL router data to .rbin format")
-    parser.add_argument("--input", "-i", type=Path, required=True, help="Input JSONL file")
-    parser.add_argument("--output", "-o", type=Path, required=True, help="Output .rbin file")
+    parser.add_argument("--input", "--in", "-i", type=Path, required=True, help="Input JSONL file")
+    parser.add_argument("--output", "--out", "-o", type=Path, required=True, help="Output .rbin file")
     parser.add_argument("--seq-len", "-T", type=int, default=None, help="Sequence length T")
-    parser.add_argument("--n-options", "-K", type=int, default=None, help="Number of options K")
+    parser.add_argument("--n-options", "--k", "-K", type=int, default=None, help="Number of options K")
+    parser.add_argument("--max-vocab", type=int, default=None, help="Optional max vocab size (unused if tokens already in range)")
     parser.add_argument("--pad-id", type=int, default=0, help="Padding token ID")
     args = parser.parse_args()
 
