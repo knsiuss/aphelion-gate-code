@@ -4,10 +4,15 @@
 import argparse
 import json
 import random
+import re
 from pathlib import Path
 
 from datasets import load_dataset
 from tokenizers import Tokenizer
+
+# Tool names are quoted JSON keys, and ToolACE names may contain spaces
+# ("Market Trends API"), so capture everything up to the closing quote.
+SYSTEM_TOOL_NAME = re.compile(r'"name"\s*:\s*"([^"]+)"')
 
 
 def _parse_tool_name(item) -> str | None:
@@ -61,30 +66,147 @@ def _extract_gold_name(row: dict) -> str | None:
     return None
 
 
-def normalize_row(row: dict, rng: random.Random, k_options: int) -> tuple[str, list[str], int] | None:
-    # 1. Already structured: {"prompt": str, "candidates": list[str], "target": int}
-    if "prompt" in row and "candidates" in row and "target" in row:
-        cands = [str(c) for c in row["candidates"]]
-        tgt = int(row["target"])
-        if len(cands) < 2 or not (0 <= tgt < len(cands)):
-            return None
+def _extract_tool_names_from_system(system_text: str) -> list[str]:
+    """Collect the function names listed in the system prompt.
 
-        indexed = list(enumerate(cands))
-        rng.shuffle(indexed)
-        picked = indexed[:k_options]
-        if not any(orig_i == tgt for orig_i, _ in picked):
-            picked[-1] = (tgt, cands[tgt])
-        rng.shuffle(picked)
+    Returns:
+        De-duplicated names in appearance order.
+    """
+    names: list[str] = []
+    for match in SYSTEM_TOOL_NAME.finditer(system_text):
+        name = match.group(1).strip()
+        if name and len(name) <= 80 and name not in names:
+            names.append(name)
+    return names
 
-        new_target = next(i for i, (orig_i, _) in enumerate(picked) if orig_i == tgt)
-        candidates = [text for _, text in picked]
-        # Downstream .rbin packing assumes a fixed K, so pad short candidate
-        # lists the same way the tool-calling branch below does.
-        while len(candidates) < k_options:
-            candidates.append(f"none_{len(candidates)}")
-        return str(row["prompt"]).strip(), candidates, new_target
 
-    # 2. Generic tool-calling shape (xLAM / ToolACE / When2Call)
+def _extract_called_tool_from_assistant(asst_text: str, candidates_pool: list[str]) -> str | None:
+    """Find which pool tool the assistant turn actually calls.
+
+    Anchoring on known names keeps multi-word names intact and stops prose like
+    "I cannot call get_weather" from being counted as a call.
+
+    Returns:
+        The earliest-mentioned pool name, or None for an abstention.
+    """
+    earliest: tuple[int, str] | None = None
+    for name in candidates_pool:
+        escaped = re.escape(name)
+        for pattern in (rf"{escaped}\s*\(", rf'"name"\s*:\s*"{escaped}"'):
+            match = re.search(pattern, asst_text)
+            if match and (earliest is None or match.start() < earliest[0]):
+                earliest = (match.start(), name)
+    return earliest[1] if earliest else None
+
+
+def _assemble_candidates(
+    tool_names: list[str],
+    gold_name: str | None,
+    rng: random.Random,
+    k_options: int,
+) -> tuple[list[str], int]:
+    """Pick K options (at least one tool slot plus abstain) and locate the gold one.
+
+    Returns:
+        The shuffled candidate list and the index of the gold option.
+    """
+    abstain_label = "no_tool"
+    # Keep one slot for no_tool so the router can learn to refuse.
+    max_tool_slots = max(1, k_options - 1)
+    pool = list(tool_names)
+    rng.shuffle(pool)
+    selected = pool[:max_tool_slots]
+
+    has_gold = bool(gold_name and gold_name in tool_names)
+    if has_gold and gold_name not in selected:
+        selected[-1] = gold_name
+
+    candidates = list(selected)
+    candidates.append(abstain_label)
+    while len(candidates) < k_options:
+        candidates.append(f"none_{len(candidates)}")
+    candidates = candidates[:k_options]
+
+    rng.shuffle(candidates)
+    target_idx = candidates.index(gold_name) if has_gold else candidates.index(abstain_label)
+    return candidates, target_idx
+
+
+def _structured_row(
+    row: dict,
+    rng: random.Random,
+    k_options: int,
+) -> tuple[str, list[str], int] | None:
+    """Handle {"prompt": str, "candidates": list[str], "target": int}."""
+    if not ("prompt" in row and "candidates" in row and "target" in row):
+        return None
+
+    cands = [str(c) for c in row["candidates"]]
+    target = int(row["target"])
+    if len(cands) < 2 or not (0 <= target < len(cands)):
+        return None
+
+    indexed = list(enumerate(cands))
+    rng.shuffle(indexed)
+    picked = indexed[:k_options]
+    if not any(orig == target for orig, _ in picked):
+        picked[-1] = (target, cands[target])
+    rng.shuffle(picked)
+
+    gold_index = next(i for i, (orig, _) in enumerate(picked) if orig == target)
+    candidates = [text for _, text in picked]
+    # .rbin packing assumes a fixed K, so pad like the tool branches do.
+    while len(candidates) < k_options:
+        candidates.append(f"none_{len(candidates)}")
+    return str(row["prompt"]).strip(), candidates, gold_index
+
+
+def _toolace_row(
+    row: dict,
+    rng: random.Random,
+    k_options: int,
+) -> tuple[str, list[str], int] | None:
+    """Handle {"system": str, "conversations": [{"from", "value"}, ...]} rows."""
+    conversations = row.get("conversations")
+    if not isinstance(conversations, list) or not conversations:
+        return None
+
+    user_query = None
+    assistant_replies: list[str] = []
+    for turn in conversations:
+        if not isinstance(turn, dict):
+            continue
+        role = str(turn.get("from") or turn.get("role") or "").lower()
+        value = str(turn.get("value") or turn.get("content") or "").strip()
+        if not value:
+            continue
+        if role in ("user", "human") and user_query is None:
+            user_query = value
+        elif role in ("assistant", "gpt", "model"):
+            assistant_replies.append(value)
+
+    tool_names = _extract_tool_names_from_system(str(row.get("system") or ""))
+    if not user_query or not tool_names:
+        return None
+
+    # ToolACE may split a call and its explanation across turns, so scan replies
+    # in order instead of trusting only the first one.
+    gold_name = None
+    for reply in assistant_replies:
+        gold_name = _extract_called_tool_from_assistant(reply, tool_names)
+        if gold_name:
+            break
+
+    candidates, target_idx = _assemble_candidates(tool_names, gold_name, rng, k_options)
+    return user_query, candidates, target_idx
+
+
+def _tool_calling_row(
+    row: dict,
+    rng: random.Random,
+    k_options: int,
+) -> tuple[str, list[str], int] | None:
+    """Handle generic {"query", "tools"} rows (xLAM shape)."""
     query = (
         row.get("query")
         or row.get("instruction")
@@ -108,26 +230,25 @@ def normalize_row(row: dict, rng: random.Random, k_options: int) -> tuple[str, l
         return None
 
     gold_name = _extract_gold_name(row)
-    abstain_label = "no_tool"
-
-    # Right pad: keep at least one no_tool slot so the router learns abstention.
-    max_tool_slots = max(1, k_options - 1)
-    rng.shuffle(tool_names)
-    selected_tools = tool_names[:max_tool_slots]
-
-    has_gold = bool(gold_name and gold_name in tool_names)
-    if has_gold and gold_name not in selected_tools:
-        selected_tools[-1] = gold_name
-
-    candidates = list(selected_tools)
-    candidates.append(abstain_label)
-    while len(candidates) < k_options:
-        candidates.append(f"none_{len(candidates)}")
-    candidates = candidates[:k_options]
-
-    rng.shuffle(candidates)
-    target_idx = candidates.index(gold_name) if has_gold else candidates.index(abstain_label)
+    candidates, target_idx = _assemble_candidates(tool_names, gold_name, rng, k_options)
     return str(query).strip(), candidates, target_idx
+
+
+def normalize_row(
+    row: dict,
+    rng: random.Random,
+    k_options: int,
+) -> tuple[str, list[str], int] | None:
+    """Turn one dataset row into (prompt, K candidates, target index).
+
+    Returns:
+        None when the row cannot supply a prompt and at least two options.
+    """
+    return (
+        _structured_row(row, rng, k_options)
+        or _toolace_row(row, rng, k_options)
+        or _tool_calling_row(row, rng, k_options)
+    )
 
 
 def encode_routing_record(
