@@ -34,6 +34,15 @@ __global__ void embed_scatter_grad_kernel(float* __restrict__ d_tok_emb,
     }
 }
 
+__global__ void accum_f32_from_scalar_kernel(float* __restrict__ dst,
+                                             const scalar_t* __restrict__ src,
+                                             int64_t numel) {
+    int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < numel) {
+        dst[i] += static_cast<float>(src[i]);
+    }
+}
+
 __global__ void add_residual_kernel(scalar_t* __restrict__ dst,
                                     const scalar_t* __restrict__ a,
                                     const scalar_t* __restrict__ b,
@@ -75,12 +84,34 @@ void launch_fill(float* ptr, int64_t n, float val) {
 
 } // namespace
 
-size_t V0Weights::total_floats() const {
-    return 0;
+size_t V0Weights::total_floats(const V0Config& cfg) const {
+    int64_t L = cfg.n_layers, D = cfg.d_model, D_ff = cfg.d_ff;
+    int64_t q_dim = cfg.n_q_heads * cfg.d_head;
+    int64_t kv_dim = cfg.n_kv_heads * cfg.d_head;
+    int64_t total = cfg.vocab_size * D + D +
+                    L * (2 * D + q_dim * D + 2 * kv_dim * D + D * q_dim +
+                         2 * cfg.d_head + 2 * D_ff * D + D * D_ff);
+    return static_cast<size_t>(total);
 }
 
-void V0Grads::zero(cudaStream_t stream) {
-    (void)stream;
+void V0Grads::zero(const V0Config& cfg, cudaStream_t stream) {
+    int64_t L = cfg.n_layers, D = cfg.d_model, D_ff = cfg.d_ff;
+    int64_t q_dim = cfg.n_q_heads * cfg.d_head;
+    int64_t kv_dim = cfg.n_kv_heads * cfg.d_head;
+
+    CUDA_CHECK(cudaMemsetAsync(tok_emb, 0, cfg.vocab_size * D * sizeof(float), stream));
+    CUDA_CHECK(cudaMemsetAsync(final_norm, 0, D * sizeof(float), stream));
+    CUDA_CHECK(cudaMemsetAsync(attn_norm, 0, L * D * sizeof(float), stream));
+    CUDA_CHECK(cudaMemsetAsync(wq, 0, L * q_dim * D * sizeof(float), stream));
+    CUDA_CHECK(cudaMemsetAsync(wk, 0, L * kv_dim * D * sizeof(float), stream));
+    CUDA_CHECK(cudaMemsetAsync(wv, 0, L * kv_dim * D * sizeof(float), stream));
+    CUDA_CHECK(cudaMemsetAsync(wo, 0, L * D * q_dim * sizeof(float), stream));
+    CUDA_CHECK(cudaMemsetAsync(q_norm, 0, L * cfg.d_head * sizeof(float), stream));
+    CUDA_CHECK(cudaMemsetAsync(k_norm, 0, L * cfg.d_head * sizeof(float), stream));
+    CUDA_CHECK(cudaMemsetAsync(ffn_norm, 0, L * D * sizeof(float), stream));
+    CUDA_CHECK(cudaMemsetAsync(w_gate, 0, L * D_ff * D * sizeof(float), stream));
+    CUDA_CHECK(cudaMemsetAsync(w_up, 0, L * D_ff * D * sizeof(float), stream));
+    CUDA_CHECK(cudaMemsetAsync(w_down, 0, L * D * D_ff * sizeof(float), stream));
 }
 
 void v0_init_weights_and_grads(GpuArena& arena, const V0Config& cfg,
@@ -176,12 +207,16 @@ void v0_alloc_scratch(GpuArena& arena, const V0Config& cfg, int64_t B, int64_t T
     s.d_q = arena.alloc<float>({B, T, q_dim}).data;
     s.d_k = arena.alloc<float>({B, T, kv_dim}).data;
     s.d_v = arena.alloc<float>({B, T, kv_dim}).data;
+    s.dq_rot = arena.alloc<float>({B, T, q_dim}).data;
+    s.dk_rot = arena.alloc<float>({B, T, kv_dim}).data;
     s.d_attn_out = arena.alloc<float>({B, T, q_dim}).data;
     s.d_gate = arena.alloc<float>({B, T, D_ff}).data;
     s.d_up = arena.alloc<float>({B, T, D_ff}).data;
     s.d_swiglu = arena.alloc<float>({B, T, D_ff}).data;
     s.delta_buf = arena.alloc<float>({B * cfg.n_q_heads * T}).data;
     s.ce_logits = arena.alloc<float>({chunk_rows * cfg.vocab_size}).data;
+    s.d_w_emb_tmp = arena.alloc<float>({cfg.vocab_size * D}).data;
+    s.d_w_emb_acc = arena.alloc<float>({cfg.vocab_size * D}).data;
     s.loss_val = arena.alloc<float>({1}).data;
 }
 
@@ -194,21 +229,9 @@ void v0_forward_backward(const BlasContext& blas, const V0Config& cfg,
     int64_t H_q = cfg.n_q_heads, H_kv = cfg.n_kv_heads, D_h = cfg.d_head;
     int64_t q_dim = H_q * D_h, kv_dim = H_kv * D_h;
     int64_t bt = B * T;
+    int64_t vd = cfg.vocab_size * D;
 
-    // Zero all parameter gradients at start of step
-    CUDA_CHECK(cudaMemsetAsync(g.tok_emb, 0, cfg.vocab_size * D * sizeof(float), stream));
-    CUDA_CHECK(cudaMemsetAsync(g.final_norm, 0, D * sizeof(float), stream));
-    CUDA_CHECK(cudaMemsetAsync(g.attn_norm, 0, L * D * sizeof(float), stream));
-    CUDA_CHECK(cudaMemsetAsync(g.wq, 0, L * q_dim * D * sizeof(float), stream));
-    CUDA_CHECK(cudaMemsetAsync(g.wk, 0, L * kv_dim * D * sizeof(float), stream));
-    CUDA_CHECK(cudaMemsetAsync(g.wv, 0, L * kv_dim * D * sizeof(float), stream));
-    CUDA_CHECK(cudaMemsetAsync(g.wo, 0, L * D * q_dim * sizeof(float), stream));
-    CUDA_CHECK(cudaMemsetAsync(g.q_norm, 0, L * D_h * sizeof(float), stream));
-    CUDA_CHECK(cudaMemsetAsync(g.k_norm, 0, L * D_h * sizeof(float), stream));
-    CUDA_CHECK(cudaMemsetAsync(g.ffn_norm, 0, L * D * sizeof(float), stream));
-    CUDA_CHECK(cudaMemsetAsync(g.w_gate, 0, L * D_ff * D * sizeof(float), stream));
-    CUDA_CHECK(cudaMemsetAsync(g.w_up, 0, L * D_ff * D * sizeof(float), stream));
-    CUDA_CHECK(cudaMemsetAsync(g.w_down, 0, L * D * D_ff * sizeof(float), stream));
+    g.zero(cfg, stream);
 
     embed_lookup_kernel<<<static_cast<unsigned int>(bt), 256, 0, stream>>>(
         s.x_cur, w.tok_emb, input_tokens, bt, D);
@@ -264,12 +287,16 @@ void v0_forward_backward(const BlasContext& blas, const V0Config& cfg,
         CUDA_CHECK(cudaGetLastError());
     }
 
-    float* rstd_final = s.rstd_ln; // reuse rstd_ln[0:bt] after loop
+    float* rstd_final = s.rstd_ln;
     rmsnorm_forward(s.norm_out, rstd_final, s.x_cur, w.final_norm, bt, D, cfg.rms_eps, stream);
 
-    chunked_ce_forward_backward(s.loss_val, s.d_norm, g.tok_emb, s.ce_logits,
-                                s.norm_out, w.tok_emb, target_tokens,
+    chunked_ce_forward_backward(blas, s.loss_val, s.d_norm, s.d_w_emb_acc, s.ce_logits,
+                                s.d_w_emb_tmp, s.norm_out, w.tok_emb, target_tokens,
                                 bt, D, cfg.vocab_size, chunk_rows, stream);
+
+    unsigned int g_vd = static_cast<unsigned int>((vd + 255) / 256);
+    accum_f32_from_scalar_kernel<<<g_vd, 256, 0, stream>>>(g.tok_emb, s.d_w_emb_acc, vd);
+    CUDA_CHECK(cudaGetLastError());
 
     CUDA_CHECK(cudaMemcpyAsync(host_loss, s.loss_val, sizeof(float),
                                cudaMemcpyDeviceToHost, stream));
@@ -283,7 +310,6 @@ void v0_forward_backward(const BlasContext& blas, const V0Config& cfg,
         scalar_t* su = s.saved_up + l * bt * D_ff;
         float* rstd_f = s.rstd_ln + (2 * l + 1) * bt;
 
-        // FFN backward: residual splits d_x into d_res and d_ffn_out
         CUDA_CHECK(cudaMemcpyAsync(s.x_next, s.d_x, bt * D * sizeof(float),
                                    cudaMemcpyDeviceToDevice, stream));
         swiglu_forward(s.swiglu_out, sg, su, bt * D_ff, stream);
@@ -306,7 +332,6 @@ void v0_forward_backward(const BlasContext& blas, const V0Config& cfg,
         add_residual_kernel<<<g_res, 256, 0, stream>>>(s.d_x, s.d_x, s.x_next, bt * D);
         CUDA_CHECK(cudaGetLastError());
 
-        // Attention backward
         scalar_t* layer_attn_in = s.saved_attn_in + l * bt * D;
         scalar_t* sq = s.saved_q_rot + l * bt * q_dim;
         scalar_t* sk = s.saved_k_rot + l * bt * kv_dim;
@@ -326,16 +351,16 @@ void v0_forward_backward(const BlasContext& blas, const V0Config& cfg,
         gemm_forward(blas, s.q_raw, s.norm_out, w.wq + l * q_dim * D, bt, q_dim, D, stream);
         gemm_forward(blas, s.k_raw, s.norm_out, w.wk + l * kv_dim * D, bt, kv_dim, D, stream);
 
-        rope_qknorm_backward(s.q_raw, g.q_norm + l * D_h, s.d_q, s.q_raw,
+        rope_qknorm_backward(s.dq_rot, g.q_norm + l * D_h, s.d_q, s.q_raw,
                              w.q_norm + l * D_h, s.rstd_q + l * bt * H_q,
                              B, T, H_q, D_h, cfg.rope_theta, stream);
-        rope_qknorm_backward(s.k_raw, g.k_norm + l * D_h, s.d_k, s.k_raw,
+        rope_qknorm_backward(s.dk_rot, g.k_norm + l * D_h, s.d_k, s.k_raw,
                              w.k_norm + l * D_h, s.rstd_k + l * bt * H_kv,
                              B, T, H_kv, D_h, cfg.rope_theta, stream);
 
-        gemm_backward(blas, s.d_norm, g.wq + l * q_dim * D, s.q_raw, s.norm_out,
+        gemm_backward(blas, s.d_norm, g.wq + l * q_dim * D, s.dq_rot, s.norm_out,
                       w.wq + l * q_dim * D, bt, q_dim, D, false, stream);
-        gemm_backward(blas, s.proj_out, g.wk + l * kv_dim * D, s.k_raw, s.norm_out,
+        gemm_backward(blas, s.proj_out, g.wk + l * kv_dim * D, s.dk_rot, s.norm_out,
                       w.wk + l * kv_dim * D, bt, kv_dim, D, false, stream);
         add_residual_kernel<<<g_res, 256, 0, stream>>>(s.d_norm, s.d_norm, s.proj_out, bt * D);
         CUDA_CHECK(cudaGetLastError());

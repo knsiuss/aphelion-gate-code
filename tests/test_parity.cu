@@ -216,15 +216,18 @@ bool test_chunked_ce(const std::string& dir, aphelion::GpuArena& arena) {
     std::fclose(f);
 
     arena.reset();
+    size_t ws_bytes = 4ULL * 1024 * 1024;
+    aphelion::BlasContext ctx; ctx.init(arena.alloc_raw(ws_bytes), ws_bytes);
     auto d_tgt = arena.alloc<int32_t>({N}); auto d_h = arena.alloc<float>({N, D}); auto d_w = arena.alloc<float>({V, D});
     auto d_loss = arena.alloc<float>({1}); auto d_dh = arena.alloc<float>({N, D});
     auto d_dw = arena.alloc<float>({V, D}); auto d_scr = arena.alloc<float>({chunk_rows, V});
+    auto d_dw_tmp = arena.alloc<float>({V, D});
     CUDA_CHECK(cudaMemcpy(d_tgt.data, h_tgt.data(), d_tgt.nbytes(), cudaMemcpyHostToDevice));
     CUDA_CHECK(cudaMemcpy(d_h.data, h_h.data(), d_h.nbytes(), cudaMemcpyHostToDevice));
     CUDA_CHECK(cudaMemcpy(d_w.data, h_w.data(), d_w.nbytes(), cudaMemcpyHostToDevice));
-    aphelion::chunked_ce_forward_backward(d_loss.data, d_dh.data, d_dw.data, d_scr.data,
+    aphelion::chunked_ce_forward_backward(ctx, d_loss.data, d_dh.data, d_dw.data, d_scr.data, d_dw_tmp.data,
                                           d_h.data, d_w.data, d_tgt.data, N, D, V, chunk_rows);
-    CUDA_CHECK(cudaDeviceSynchronize());
+    CUDA_CHECK(cudaDeviceSynchronize()); ctx.destroy();
 
     std::vector<float> g_loss(1), g_dh(nd), g_dw(vd);
     CUDA_CHECK(cudaMemcpy(g_loss.data(), d_loss.data, 4, cudaMemcpyDeviceToHost));

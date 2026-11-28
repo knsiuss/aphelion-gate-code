@@ -22,23 +22,21 @@ struct V0Config {
 };
 
 struct V0Weights {
-    float* tok_emb = nullptr; // [V, D]
-    float* final_norm = nullptr; // [D]
+    float* tok_emb = nullptr;
+    float* final_norm = nullptr;
+    float* attn_norm = nullptr;
+    float* wq = nullptr;
+    float* wk = nullptr;
+    float* wv = nullptr;
+    float* wo = nullptr;
+    float* q_norm = nullptr;
+    float* k_norm = nullptr;
+    float* ffn_norm = nullptr;
+    float* w_gate = nullptr;
+    float* w_up = nullptr;
+    float* w_down = nullptr;
 
-    // Per-layer pointers stored flat as [L, ...]
-    float* attn_norm = nullptr; // [L, D]
-    float* wq = nullptr; // [L, H_q * D_h, D]
-    float* wk = nullptr; // [L, H_kv * D_h, D]
-    float* wv = nullptr; // [L, H_kv * D_h, D]
-    float* wo = nullptr; // [L, D, H_q * D_h]
-    float* q_norm = nullptr; // [L, D_h]
-    float* k_norm = nullptr; // [L, D_h]
-    float* ffn_norm = nullptr; // [L, D]
-    float* w_gate = nullptr; // [L, D_ff, D]
-    float* w_up = nullptr; // [L, D_ff, D]
-    float* w_down = nullptr; // [L, D, D_ff]
-
-    size_t total_floats() const;
+    size_t total_floats(const V0Config& cfg) const;
 };
 
 struct V0Grads {
@@ -56,29 +54,28 @@ struct V0Grads {
     float* w_up = nullptr;
     float* w_down = nullptr;
 
-    void zero(cudaStream_t stream = nullptr);
+    void zero(const V0Config& cfg, cudaStream_t stream = nullptr);
 };
 
 struct V0Scratch {
-    scalar_t* x_cur = nullptr; // [B, T, D]
-    scalar_t* x_next = nullptr; // [B, T, D]
-    scalar_t* norm_out = nullptr; // [B, T, D]
-    float* rstd_ln = nullptr; // [L * 2 * B * T]
-    scalar_t* q_raw = nullptr; // [B, T, H_q * D_h]
-    scalar_t* k_raw = nullptr; // [B, T, H_kv * D_h]
-    scalar_t* v_raw = nullptr; // [B, T, H_kv * D_h]
-    scalar_t* q_rot = nullptr; // [B, T, H_q * D_h]
-    scalar_t* k_rot = nullptr; // [B, T, H_kv * D_h]
-    float* rstd_q = nullptr; // [L * B * T * H_q]
-    float* rstd_k = nullptr; // [L * B * T * H_kv]
-    scalar_t* attn_out = nullptr; // [B, T, H_q * D_h]
-    float* lse = nullptr; // [L * B * H_q * T]
-    scalar_t* proj_out = nullptr; // [B, T, D]
-    scalar_t* gate = nullptr; // [B, T, D_ff]
-    scalar_t* up = nullptr; // [B, T, D_ff]
-    scalar_t* swiglu_out = nullptr; // [B, T, D_ff]
+    scalar_t* x_cur = nullptr;
+    scalar_t* x_next = nullptr;
+    scalar_t* norm_out = nullptr;
+    float* rstd_ln = nullptr;
+    scalar_t* q_raw = nullptr;
+    scalar_t* k_raw = nullptr;
+    scalar_t* v_raw = nullptr;
+    scalar_t* q_rot = nullptr;
+    scalar_t* k_rot = nullptr;
+    float* rstd_q = nullptr;
+    float* rstd_k = nullptr;
+    scalar_t* attn_out = nullptr;
+    float* lse = nullptr;
+    scalar_t* proj_out = nullptr;
+    scalar_t* gate = nullptr;
+    scalar_t* up = nullptr;
+    scalar_t* swiglu_out = nullptr;
 
-    // Saved activations across layers [L, B, T, ...]
     scalar_t* saved_attn_in = nullptr;
     scalar_t* saved_q_rot = nullptr;
     scalar_t* saved_k_rot = nullptr;
@@ -88,19 +85,22 @@ struct V0Scratch {
     scalar_t* saved_gate = nullptr;
     scalar_t* saved_up = nullptr;
 
-    // Backward buffers
     scalar_t* d_x = nullptr;
     scalar_t* d_norm = nullptr;
     scalar_t* d_q = nullptr;
     scalar_t* d_k = nullptr;
     scalar_t* d_v = nullptr;
+    scalar_t* dq_rot = nullptr;
+    scalar_t* dk_rot = nullptr;
     scalar_t* d_attn_out = nullptr;
     scalar_t* d_gate = nullptr;
     scalar_t* d_up = nullptr;
     scalar_t* d_swiglu = nullptr;
-    float* delta_buf = nullptr; // [B, H_q, T]
-    float* ce_logits = nullptr; // [chunk_rows, V]
-    float* loss_val = nullptr; // [1]
+    float* delta_buf = nullptr;
+    scalar_t* ce_logits = nullptr;
+    scalar_t* d_w_emb_tmp = nullptr;
+    scalar_t* d_w_emb_acc = nullptr;
+    float* loss_val = nullptr;
 };
 
 void v0_init_weights_and_grads(GpuArena& arena, const V0Config& cfg,

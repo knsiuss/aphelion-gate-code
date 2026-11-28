@@ -62,11 +62,14 @@ void attention_backward(scalar_t* dq, scalar_t* dk, scalar_t* dv, float* delta_b
                         int64_t B, int64_t T, int64_t H_q, int64_t H_kv, int64_t D,
                         int64_t prefix_len, cudaStream_t stream = nullptr);
 
-void chunked_ce_forward_backward(float* loss_out, scalar_t* d_h, float* d_w_emb,
-                                 float* logits_scratch, const scalar_t* h,
-                                 const scalar_t* w_emb, const int32_t* targets,
-                                 int64_t N, int64_t D, int64_t V,
-                                 int64_t chunk_rows, cudaStream_t stream = nullptr);
+// logits_scratch: [chunk_rows, V]; d_w_scratch: [V, D]; loss_out: [1]
+void chunked_ce_forward_backward(const BlasContext& ctx, float* loss_out,
+                                 scalar_t* d_h, scalar_t* d_w_emb,
+                                 scalar_t* logits_scratch, scalar_t* d_w_scratch,
+                                 const scalar_t* h, const scalar_t* w_emb,
+                                 const int32_t* targets, int64_t N, int64_t D,
+                                 int64_t V, int64_t chunk_rows,
+                                 cudaStream_t stream = nullptr);
 
 void adamw_step(float* param, float* m, float* v, const float* grad,
                 int64_t numel, float lr, float beta1, float beta2,
