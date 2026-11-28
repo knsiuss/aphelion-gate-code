@@ -67,6 +67,92 @@ def gen_swiglu(out_dir: str, numel: int = 32768) -> None:
         for arr in (gate_f32, up_f32, dout_f32, out, d_gate, d_up):
             f.write(arr.astype(np.float32).tobytes())
 
+def gen_rope_qknorm(out_dir: str, b: int = 2, t: int = 16, h: int = 4, d: int = 64,
+                    eps: float = 1e-6, theta: float = 10000.0) -> None:
+    rng = np.random.default_rng(45)
+    x_f32 = rng.standard_normal((b, t, h, d)).astype(np.float32)
+    w_f32 = (1.0 + 0.1 * rng.standard_normal((d,))).astype(np.float32)
+    dout_f32 = rng.standard_normal((b, t, h, d)).astype(np.float32)
+
+    x, w, dout = x_f32.astype(np.float64), w_f32.astype(np.float64), dout_f32.astype(np.float64)
+    half = d // 2
+    pos = np.arange(t, dtype=np.float64)[:, None]
+    freqs = 1.0 / (theta ** (2.0 * np.arange(half, dtype=np.float64) / d))
+    angles = pos * freqs[None, :]
+    cos = np.cos(angles)[None, :, None, :]
+    sin = np.sin(angles)[None, :, None, :]
+
+    rstd = 1.0 / np.sqrt(np.mean(x * x, axis=-1) + eps)
+    x_hat = x * rstd[..., None]
+    xn = x_hat * w[None, None, None, :]
+    out = np.concatenate([xn[..., :half] * cos - xn[..., half:] * sin,
+                          xn[..., :half] * sin + xn[..., half:] * cos], axis=-1)
+
+    dy_norm = np.concatenate([dout[..., :half] * cos + dout[..., half:] * sin,
+                              -dout[..., :half] * sin + dout[..., half:] * cos], axis=-1)
+    dw = np.sum(dy_norm * x_hat, axis=(0, 1, 2))
+    m = dy_norm * w[None, None, None, :]
+    mean_dot = np.mean(m * x_hat, axis=-1, keepdims=True)
+    dx = rstd[..., None] * (m - x_hat * mean_dot)
+
+    path = os.path.join(out_dir, "rope_qknorm.bin")
+    with open(path, "wb") as f:
+        f.write(struct.pack("<iiiiiff", 0x41504834, b, t, h, d, eps, theta))
+        for arr in (x_f32, w_f32, dout_f32, out, rstd, dx, dw):
+            f.write(arr.astype(np.float32).tobytes())
+
+
+def gen_attention(out_dir: str, b: int = 2, t: int = 24, h_q: int = 4, h_kv: int = 2,
+                  d: int = 64, prefix_len: int = 10) -> None:
+    rng = np.random.default_rng(46)
+    q_f32 = rng.standard_normal((b, t, h_q, d)).astype(np.float32)
+    k_f32 = rng.standard_normal((b, t, h_kv, d)).astype(np.float32)
+    v_f32 = rng.standard_normal((b, t, h_kv, d)).astype(np.float32)
+    dout_f32 = rng.standard_normal((b, t, h_q, d)).astype(np.float32)
+
+    q = q_f32.astype(np.float64).transpose(0, 2, 1, 3)
+    k_raw = k_f32.astype(np.float64).transpose(0, 2, 1, 3)
+    v_raw = v_f32.astype(np.float64).transpose(0, 2, 1, 3)
+    dout = dout_f32.astype(np.float64).transpose(0, 2, 1, 3)
+
+    rep = h_q // h_kv
+    k = np.repeat(k_raw, rep, axis=1)
+    v = np.repeat(v_raw, rep, axis=1)
+    scale = 1.0 / np.sqrt(d)
+
+    # Prefix-bidirectional mask: j <= t OR (t < prefix_len AND j < prefix_len)
+    ti = np.arange(t)[:, None]
+    ji = np.arange(t)[None, :]
+    mask = (ji <= ti) | ((ti < prefix_len) & (ji < prefix_len))
+
+    scores = (q @ k.transpose(0, 1, 3, 2)) * scale
+    scores = np.where(mask[None, None, :, :], scores, -1e30)
+    m = np.max(scores, axis=-1, keepdims=True)
+    exp_s = np.exp(scores - m)
+    l = np.sum(exp_s, axis=-1, keepdims=True)
+    p = exp_s / l
+    lse = (m + np.log(l)).squeeze(-1)
+    out = p @ v
+
+    delta = np.sum(dout * out, axis=-1, keepdims=True)
+    dp = dout @ v.transpose(0, 1, 3, 2)
+    ds = p * (dp - delta) * scale
+    dq = ds @ k
+    dk_full = ds.transpose(0, 1, 3, 2) @ q
+    dv_full = p.transpose(0, 1, 3, 2) @ dout
+
+    dk = dk_full.reshape(b, h_kv, rep, t, d).sum(axis=2)
+    dv = dv_full.reshape(b, h_kv, rep, t, d).sum(axis=2)
+
+    path = os.path.join(out_dir, "attention.bin")
+    with open(path, "wb") as f:
+        f.write(struct.pack("<iiiiiii", 0x41504835, b, t, h_q, h_kv, d, prefix_len))
+        for arr in (q_f32, k_f32, v_f32, dout_f32,
+                    out.transpose(0, 2, 1, 3), lse,
+                    dq.transpose(0, 2, 1, 3), dk.transpose(0, 2, 1, 3),
+                    dv.transpose(0, 2, 1, 3)):
+            f.write(arr.astype(np.float32).tobytes())
+
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
@@ -76,4 +162,6 @@ if __name__ == "__main__":
     gen_rmsnorm(args.out_dir)
     gen_gemm(args.out_dir)
     gen_swiglu(args.out_dir)
+    gen_rope_qknorm(args.out_dir)
+    gen_attention(args.out_dir)
     print(f"[OK] Wrote rmsnorm/gemm/swiglu oracles to {args.out_dir}")

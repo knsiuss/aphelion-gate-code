@@ -17,6 +17,8 @@ add_library(aphelion_core STATIC
     src/kernels/rmsnorm.cu
     src/kernels/gemm.cu
     src/kernels/swiglu.cu
+    src/kernels/rope_qknorm.cu
+    src/kernels/attention.cu
 )
 
 target_include_directories(aphelion_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
