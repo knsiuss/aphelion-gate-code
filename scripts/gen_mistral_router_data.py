@@ -69,7 +69,17 @@ def main() -> None:
 
     api_key = os.environ.get("MISTRAL_API_KEY", "").strip()
     if not api_key:
-        raise RuntimeError("Set MISTRAL_API_KEY environment variable first.")
+        try:
+            from google.colab import userdata
+            api_key = (userdata.get("MISTRAL_API_KEY") or "").strip()
+            if not os.environ.get("HF_TOKEN"):
+                hf_tok = userdata.get("HF_TOKEN")
+                if hf_tok:
+                    os.environ["HF_TOKEN"] = hf_tok.strip()
+        except Exception:
+            pass
+    if not api_key:
+        raise RuntimeError("Set MISTRAL_API_KEY in environment or Colab Secrets first.")
 
     args.out.parent.mkdir(parents=True, exist_ok=True)
     written = 0
