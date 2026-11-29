@@ -11,6 +11,7 @@ if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
 endif()
 
 option(APHELION_USE_BF16 "Enable native BF16 compute (requires SM >= 80)" OFF)
+option(APHELION_USE_NCCL "Enable multi-GPU Data Parallel via NCCL" OFF)
 
 find_package(CUDAToolkit REQUIRED)
 
@@ -59,6 +60,16 @@ target_link_libraries(test_dataloader PRIVATE aphelion_core)
 
 add_executable(aphelion_train src/train.cu)
 target_link_libraries(aphelion_train PRIVATE aphelion_core)
+if(APHELION_USE_NCCL)
+    find_path(NCCL_INCLUDE_DIR nccl.h HINTS /usr/include /usr/local/cuda/include)
+    find_library(NCCL_LIBRARY nccl HINTS /usr/lib/x86_64-linux-gnu /usr/local/cuda/lib64)
+    if(NOT NCCL_INCLUDE_DIR OR NOT NCCL_LIBRARY)
+        message(FATAL_ERROR "APHELION_USE_NCCL=ON but nccl.h or libnccl not found")
+    endif()
+    target_include_directories(aphelion_train PRIVATE ${NCCL_INCLUDE_DIR})
+    target_link_libraries(aphelion_train PRIVATE ${NCCL_LIBRARY})
+    target_compile_definitions(aphelion_train PRIVATE APHELION_NCCL=1)
+endif()
 
 
 add_executable(aphelion_generate src/generate.cu)

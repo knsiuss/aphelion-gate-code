@@ -12,6 +12,20 @@
 #include <string>
 #include <vector>
 
+#ifdef APHELION_NCCL
+#include <nccl.h>
+#include <thread>
+#define NCCL_CHECK(expr)                                                        \
+    do {                                                                        \
+        ncclResult_t res__ = (expr);                                            \
+        if (res__ != ncclSuccess) {                                             \
+            std::fprintf(stderr, "[NCCL ERROR] %s:%d: %s\n", __FILE__,          \
+                         __LINE__, ncclGetErrorString(res__));                  \
+            std::exit(EXIT_FAILURE);                                            \
+        }                                                                       \
+    } while (0)
+#endif
+
 namespace {
 
 struct CliArgs {
@@ -31,6 +45,7 @@ struct CliArgs {
     int64_t batch_size = 4;
     int64_t seq_len = 128;
     int64_t chunk_rows = 128;
+    int gpus = 1;
 };
 
 CliArgs parse_args(int argc, char** argv) {
@@ -52,9 +67,11 @@ CliArgs parse_args(int argc, char** argv) {
         else if (std::strcmp(argv[i], "--T") == 0 && i + 1 < argc) a.seq_len = std::atoll(argv[++i]);
         else if (std::strcmp(argv[i], "--chunk-rows") == 0 && i + 1 < argc) a.chunk_rows = std::atoll(argv[++i]);
         else if (std::strcmp(argv[i], "--arch") == 0 && i + 1 < argc) a.arch = argv[++i];
+        else if (std::strcmp(argv[i], "--gpus") == 0 && i + 1 < argc) a.gpus = std::atoi(argv[++i]);
     }
     if (a.grad_accum < 1) a.grad_accum = 1;
     if (a.chunk_rows < 1) a.chunk_rows = 128;
+    if (a.gpus < 1) a.gpus = 1;
     return a;
 }
 
@@ -128,8 +145,9 @@ float eval_val_loss(const aphelion::BlasContext& blas, const aphelion::V0Config&
 
 } // namespace
 
-int main(int argc, char** argv) {
-    CliArgs args = parse_args(argc, argv);
+int run_worker(int rank, int world_size, const CliArgs& args, void* nccl_comm_ptr) {
+    if (world_size > 1) CUDA_CHECK(cudaSetDevice(rank));
+    bool is_main = (rank == 0);
 
     aphelion::V0Config cfg = (args.arch == "200m")
         ? aphelion::V0Config::gatecore_200m()
@@ -154,11 +172,13 @@ int main(int argc, char** argv) {
     aphelion::v0_init_weights_and_grads(arena, cfg, weights, grads);
 
     int64_t n_params = static_cast<int64_t>(weights.total_floats(cfg));
-    std::printf("[ARCH] %s | %.2fM params | L=%lld D=%lld D_ff=%lld H=%lld/%lld\n",
-                args.arch.c_str(), static_cast<double>(n_params) / 1e6,
-                static_cast<long long>(cfg.n_layers), static_cast<long long>(cfg.d_model),
-                static_cast<long long>(cfg.d_ff), static_cast<long long>(cfg.n_q_heads),
-                static_cast<long long>(cfg.n_kv_heads));
+    if (is_main) {
+        std::printf("[ARCH] %s | %.2fM params | L=%lld D=%lld D_ff=%lld H=%lld/%lld | gpus=%d\n",
+                    args.arch.c_str(), static_cast<double>(n_params) / 1e6,
+                    static_cast<long long>(cfg.n_layers), static_cast<long long>(cfg.d_model),
+                    static_cast<long long>(cfg.d_ff), static_cast<long long>(cfg.n_q_heads),
+                    static_cast<long long>(cfg.n_kv_heads), world_size);
+    }
     float* d_m = arena.alloc<float>({n_params}).data;
     float* d_v = arena.alloc<float>({n_params}).data;
     float* d_norm_sq = arena.alloc<float>({1}).data;
@@ -179,8 +199,10 @@ int main(int argc, char** argv) {
         aphelion::load_checkpoint(args.ckpt_in, cfg, weights, d_m, d_v, meta);
         aphelion::v0_sync_compute_weights(cfg, weights);
         if (use_shard) loader.seek(meta.data_pos);
-        std::printf("[RESUME] step=%d data_pos=%llu max_lr=%.2e\n",
-                    meta.step, static_cast<unsigned long long>(meta.data_pos), meta.lr);
+        if (is_main) {
+            std::printf("[RESUME] step=%d data_pos=%llu max_lr=%.2e\n",
+                        meta.step, static_cast<unsigned long long>(meta.data_pos), meta.lr);
+        }
     }
 
     std::vector<int32_t> h_in(bt), h_tgt(bt);
@@ -201,7 +223,14 @@ int main(int argc, char** argv) {
         double loss_sum = 0.0;
         for (int m = 0; m < args.grad_accum; ++m) {
             if (use_shard) {
-                loader.next_batch(h_in.data(), h_tgt.data(), B, T);
+                for (int r = 0; r < world_size; ++r) {
+                    if (r == rank) {
+                        loader.next_batch(h_in.data(), h_tgt.data(), B, T);
+                    } else {
+                        std::vector<int32_t> skip_in(bt), skip_tgt(bt);
+                        loader.next_batch(skip_in.data(), skip_tgt.data(), B, T);
+                    }
+                }
                 CUDA_CHECK(cudaMemcpy(d_in.data, h_in.data(), d_in.nbytes(), cudaMemcpyHostToDevice));
                 CUDA_CHECK(cudaMemcpy(d_tgt.data, h_tgt.data(), d_tgt.nbytes(), cudaMemcpyHostToDevice));
             }
@@ -212,8 +241,22 @@ int main(int argc, char** argv) {
             loss_sum += static_cast<double>(micro_loss);
         }
 
-        if (args.grad_accum > 1) {
-            float inv_acc = 1.0f / static_cast<float>(args.grad_accum);
+#ifdef APHELION_NCCL
+        if (world_size > 1) {
+            ncclComm_t comm = static_cast<ncclComm_t>(nccl_comm_ptr);
+            NCCL_CHECK(ncclGroupStart());
+            for_each_v0_param(cfg, weights, grads, [&](float*, float* gr, int64_t n, float) {
+                NCCL_CHECK(ncclAllReduce(gr, gr, static_cast<size_t>(n), ncclFloat, ncclSum, comm, nullptr));
+            });
+            NCCL_CHECK(ncclGroupEnd());
+        }
+#else
+        (void)nccl_comm_ptr;
+#endif
+
+        int total_accum = args.grad_accum * world_size;
+        if (total_accum > 1) {
+            float inv_acc = 1.0f / static_cast<float>(total_accum);
             for_each_v0_param(cfg, weights, grads, [&](float*, float* gr, int64_t n, float) {
                 aphelion::grad_scale(gr, n, inv_acc);
             });
@@ -235,15 +278,15 @@ int main(int argc, char** argv) {
         meta.step = s;
         if (use_shard) meta.data_pos = loader.position();
 
-        if (s == start_step || s % 10 == 0 || s == end_step) {
+        if (is_main && (s == start_step || s % 10 == 0 || s == end_step)) {
             CUDA_CHECK(cudaDeviceSynchronize());
             double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-            double tok_s = static_cast<double>(s - start_step + 1) * bt * args.grad_accum / (sec > 1e-6 ? sec : 1e-6);
+            double tok_s = static_cast<double>(s - start_step + 1) * bt * args.grad_accum * world_size / (sec > 1e-6 ? sec : 1e-6);
             std::printf("[step %4d/%4d] loss=%.4f gnorm=%.2f lr=%.2e tok/s=%.0f arena=%zu MiB\n",
                         s, end_step, loss, gnorm, cur_lr, tok_s, arena.used_bytes() / (1024 * 1024));
         }
 
-        if (use_val && args.eval_every > 0 && (s % args.eval_every == 0 || s == end_step)) {
+        if (is_main && use_val && args.eval_every > 0 && (s % args.eval_every == 0 || s == end_step)) {
             float val_loss = eval_val_loss(blas, cfg, weights, scratch, val_loader,
                                            d_in.data, d_tgt.data, h_in, h_tgt,
                                            B, T, chunk_rows, args.eval_steps);
@@ -252,7 +295,7 @@ int main(int argc, char** argv) {
     }
 
     CUDA_CHECK(cudaDeviceSynchronize());
-    if (!args.ckpt_out.empty()) {
+    if (is_main && !args.ckpt_out.empty()) {
         aphelion::save_checkpoint(args.ckpt_out, cfg, weights, d_m, d_v, meta);
         std::printf("[CKPT] Saved step=%d pos=%llu to %s\n",
                     meta.step, static_cast<unsigned long long>(meta.data_pos), args.ckpt_out.c_str());
@@ -260,4 +303,30 @@ int main(int argc, char** argv) {
 
     blas.destroy();
     return EXIT_SUCCESS;
+}
+
+int main(int argc, char** argv) {
+    CliArgs args = parse_args(argc, argv);
+    if (args.gpus <= 1) {
+        return run_worker(0, 1, args, nullptr);
+    }
+#ifdef APHELION_NCCL
+    std::vector<ncclComm_t> comms(static_cast<size_t>(args.gpus));
+    std::vector<int> devs(static_cast<size_t>(args.gpus));
+    for (int i = 0; i < args.gpus; ++i) devs[static_cast<size_t>(i)] = i;
+    NCCL_CHECK(ncclCommInitAll(comms.data(), args.gpus, devs.data()));
+
+    std::vector<std::thread> threads;
+    for (int r = 0; r < args.gpus; ++r) {
+        threads.emplace_back([&, r]() {
+            run_worker(r, args.gpus, args, comms[static_cast<size_t>(r)]);
+        });
+    }
+    for (auto& t : threads) t.join();
+    for (int i = 0; i < args.gpus; ++i) ncclCommDestroy(comms[static_cast<size_t>(i)]);
+    return EXIT_SUCCESS;
+#else
+    std::fprintf(stderr, "[ERROR] --gpus > 1 requires building with -DAPHELION_USE_NCCL=ON\n");
+    return EXIT_FAILURE;
+#endif
 }
