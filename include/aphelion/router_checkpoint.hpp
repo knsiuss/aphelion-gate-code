@@ -28,7 +28,8 @@ struct RouterCheckpointHeader {
     int32_t  r_d_model;
     int32_t  r_d_ff;
     int32_t  r_n_heads;
-    uint32_t reserved[12];
+    uint32_t r_n_think_steps;
+    uint32_t reserved[11];
 };
 static_assert(sizeof(RouterCheckpointHeader) == 128, "RouterCheckpointHeader must be 128 bytes");
 

@@ -463,6 +463,72 @@ void test_p10_recurrent_latent_cot(const aphelion::BlasContext& blas) {
     check(std::isfinite(rloss) && rloss > 0.0f, "P10: Recurrent Latent-CoT backward yields finite loss & accumulated grads");
 }
 
+// P11 (V-9, V-10, V-11): 200M arena calculation, null optimizer skip, 1x-backbone step_and_score parity, RCKP think_steps
+void test_p11_v9_v10_v11_fixes(const aphelion::BlasContext& blas, const std::filesystem::path& tmp_dir) {
+    const float tol = aphelion::kUseLowPrec ? 5e-2f : 1e-5f;
+    auto cfg200 = aphelion::V0Config::gatecore_200m();
+    aphelion::V0Weights tmp_w{};
+    size_t est_infer = aphelion::estimate_v0_arena_bytes(cfg200, 1, 128, 1, false, false);
+    check(est_infer > tmp_w.total_floats(cfg200) * sizeof(float),
+          "P11/V-9: 200M inference arena sizing exceeds 200M weight footprint (prevents 512MiB OOM)");
+
+    auto vcfg = tiny_v0_cfg();
+    auto rcfg = tiny_router_cfg();
+    rcfg.n_think_steps = 3;
+    const int64_t B = 2, T = 8, K = 4;
+
+    aphelion::GpuArena arena;
+    arena.init(128ULL * 1024 * 1024);
+    aphelion::V0Weights vw; aphelion::V0Grads vg; aphelion::V0Scratch vs;
+    aphelion::v0_init_weights_and_grads(arena, vcfg, vw, vg, false);
+    aphelion::v0_alloc_scratch(arena, vcfg, B, T, 4, vs, false);
+    aphelion::RouterWeights rw; aphelion::RouterGrads rg; aphelion::RouterScratch rs;
+    aphelion::router_init_weights_and_grads(arena, rcfg, rw, rg, false);
+    aphelion::router_alloc_scratch(arena, rcfg, B, K, rs, false);
+
+    // Null d_m/d_v skip in load_checkpoint (V-9 -1.6GiB inference savings)
+    const std::string apck_p11 = (tmp_dir / "p11.apck").string();
+    int64_t np = static_cast<int64_t>(vw.total_floats(vcfg));
+    auto dm = arena.alloc<float>({np}), dv = arena.alloc<float>({np});
+    CUDA_CHECK(cudaMemset(dm.data, 0, dm.nbytes()));
+    CUDA_CHECK(cudaMemset(dv.data, 0, dv.nbytes()));
+    aphelion::TrainStateMeta m_out{5, 42, 1e-4f, np, 10}, m_in{};
+    aphelion::save_checkpoint(apck_p11, vcfg, vw, dm.data, dv.data, m_out);
+    aphelion::V0Weights vw2; aphelion::V0Grads vg2;
+    aphelion::v0_init_weights_and_grads(arena, vcfg, vw2, vg2, false);
+    aphelion::load_checkpoint(apck_p11, vcfg, vw2, nullptr, nullptr, m_in);
+    check(m_in.step == 5 && m_in.data_pos == 10, "P11/V-9: load_checkpoint skips nullptr d_m/d_v cleanly");
+
+    // 1x backbone prepare + 3x router_step_and_score == v0_router_forward(n_think_steps=3) (V-10)
+    std::vector<int32_t> h_tok = {1, 4, 7, 2, 5, 8, 3, 6,  2, 5, 8, 1, 4, 7, 3, 6};
+    std::vector<int32_t> h_dec = {7, 6};
+    std::vector<int32_t> h_opt = {0, 2, 4, 6, 1, 3, 5, 7};
+    auto d_tok = arena.alloc<int32_t>({B, T});
+    auto d_dec = arena.alloc<int32_t>({B});
+    auto d_opt = arena.alloc<int32_t>({B, K});
+    CUDA_CHECK(cudaMemcpy(d_tok.data, h_tok.data(), d_tok.nbytes(), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_dec.data, h_dec.data(), d_dec.nbytes(), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_opt.data, h_opt.data(), d_opt.nbytes(), cudaMemcpyHostToDevice));
+
+    std::vector<float> ref_l(B * K), step_l(B * K);
+    aphelion::v0_router_forward(blas, vcfg, vw, vs, rcfg, rw, rs, d_tok.data, d_dec.data, d_opt.data, B, T, K);
+    CUDA_CHECK(cudaMemcpy(ref_l.data(), rs.logits, B * K * sizeof(float), cudaMemcpyDeviceToHost));
+
+    aphelion::v0_router_prepare_inputs(blas, vcfg, vw, vs, d_tok.data, d_dec.data, d_opt.data, rs.q_state, rs.x_cur, B, T, K);
+    for (int64_t st = 1; st <= 3; ++st) {
+        aphelion::router_step_and_score(blas, rcfg, rw, rs, rs.q_state, rs.x_cur, B, K, st == 1);
+    }
+    CUDA_CHECK(cudaMemcpy(step_l.data(), rs.logits, B * K * sizeof(float), cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaDeviceSynchronize());
+    check(max_abs_diff(ref_l, step_l) <= tol, "P11/V-10: 1x backbone prepare + router_step_and_score matches v0_router_forward");
+
+    // RCKP persists r_n_think_steps (V-11)
+    const std::string rckpt_p11 = (tmp_dir / "p11.rckpt").string();
+    aphelion::save_router_checkpoint(rckpt_p11, vcfg, vw, rcfg, rw, 1.5f, 99);
+    auto hdr = aphelion::read_router_checkpoint_header(rckpt_p11);
+    check(hdr.r_n_think_steps == 3, "P11/V-11: RCKP header persists r_n_think_steps");
+}
+
 } // namespace
 
 int main() {
@@ -479,6 +545,7 @@ int main() {
     test_p3_kernel_fusions();
     test_p4_p5_p8_p9_training_and_checkpoints(blas, tmp_dir);
     test_p10_recurrent_latent_cot(blas);
+    test_p11_v9_v10_v11_fixes(blas, tmp_dir);
 
     blas.destroy();
     std::error_code ec;
@@ -486,7 +553,7 @@ int main() {
 
     if (g_failures == 0) {
         const char* prec = aphelion::kUseBf16 ? "BF16" : (aphelion::kUseFp16 ? "FP16" : "FP32");
-        std::printf("[PASS] All GPU property checks (P1-P5, P8, P9, P10; %s) passed!\n", prec);
+        std::printf("[PASS] All GPU property checks (P1-P5, P8-P11; %s) passed!\n", prec);
         return 0;
     }
     std::fprintf(stderr, "[FAIL] %d GPU property check(s) failed\n", g_failures);

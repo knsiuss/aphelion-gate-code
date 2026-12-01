@@ -230,6 +230,7 @@ void router_alloc_scratch(GpuArena& arena, const RouterConfig& cfg,
     s.q_proj = arena.alloc<scalar_t>({B, D}).data;
     s.k_proj = arena.alloc<scalar_t>({bk, D}).data;
     s.logits = arena.alloc<float>({B, K}).data;
+    s.q_state = arena.alloc<scalar_t>({B, D}).data;
 
     if (training) {
         int64_t R = std::max<int64_t>(1, cfg.n_think_steps);
@@ -252,6 +253,28 @@ void router_alloc_scratch(GpuArena& arena, const RouterConfig& cfg,
         s.d_k_proj = arena.alloc<scalar_t>({bk, D}).data;
         s.d_q_state = arena.alloc<scalar_t>({B, D}).data;
     }
+}
+
+void router_step_and_score(const BlasContext& blas, const RouterConfig& cfg,
+                           const RouterWeights& w, RouterScratch& s,
+                           const scalar_t* q_state, const scalar_t* opt_embs,
+                           int64_t B, int64_t K, bool first_step, cudaStream_t stream) {
+    int64_t D = cfg.d_model, bk = B * K;
+    if (first_step && s.x_cur != opt_embs) {
+        CUDA_CHECK(cudaMemcpyAsync(s.x_cur, opt_embs, static_cast<size_t>(bk * D) * sizeof(scalar_t),
+                                   cudaMemcpyDeviceToDevice, stream));
+    }
+    for (int64_t l = 0; l < cfg.n_layers; ++l) {
+        run_interactor_layer(blas, cfg, w, s, s.x_cur, s.x_cur, l, B, K, stream);
+    }
+    rmsnorm_forward(s.q_norm_out, s.rstd_ptr_q, q_state, w.cw.ptr_q_norm, B, D, cfg.rms_eps, stream);
+    rmsnorm_forward(s.k_norm_out, s.rstd_ptr_k, s.x_cur, w.cw.ptr_k_norm, bk, D, cfg.rms_eps, stream);
+    gemm_forward(blas, s.q_proj, s.q_norm_out, w.cw.w_ptr_q, B, D, D, stream);
+    gemm_forward(blas, s.k_proj, s.k_norm_out, w.cw.w_ptr_k, bk, D, D, stream);
+
+    float scale = 1.0f / std::sqrt(static_cast<float>(D));
+    pointer_logits_kernel<<<static_cast<unsigned int>(bk), 256, 0, stream>>>(s.logits, s.q_proj, s.k_proj, B, K, D, scale);
+    CUDA_CHECK(cudaGetLastError());
 }
 
 void router_forward(const BlasContext& blas, const RouterConfig& cfg,

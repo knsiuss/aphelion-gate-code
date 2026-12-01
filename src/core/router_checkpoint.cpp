@@ -73,6 +73,7 @@ void save_router_checkpoint(const std::string& path,
     hdr.r_d_model     = static_cast<int32_t>(rcfg.d_model);
     hdr.r_d_ff        = static_cast<int32_t>(rcfg.d_ff);
     hdr.r_n_heads     = static_cast<int32_t>(rcfg.n_heads);
+    hdr.r_n_think_steps = static_cast<uint32_t>(std::max<int64_t>(1, rcfg.n_think_steps));
 
     out.write(reinterpret_cast<const char*>(&hdr), sizeof(hdr));
 

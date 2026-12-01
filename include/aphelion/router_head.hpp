@@ -140,6 +140,7 @@ struct RouterScratch {
     float* logits = nullptr;
     float* d_logits = nullptr;
     float* loss_val = nullptr;
+    scalar_t* q_state = nullptr;
 
     scalar_t* d_x = nullptr;
     scalar_t* d_norm = nullptr;
@@ -163,6 +164,25 @@ void router_init_weights_and_grads(GpuArena& arena, const RouterConfig& cfg,
 void router_alloc_scratch(GpuArena& arena, const RouterConfig& cfg,
                           int64_t B, int64_t K, RouterScratch& s,
                           bool training = true);
+
+inline size_t estimate_router_arena_bytes(const RouterConfig& cfg, int64_t B, int64_t K, bool training = true) {
+    RouterWeights tmp{};
+    const size_t n_params = tmp.total_floats(cfg);
+    const size_t weight_bytes = n_params * ((training ? 4ULL : 1ULL) * sizeof(float) +
+        (kUseLowPrec ? sizeof(scalar_t) : 0ULL));
+    const size_t bk = static_cast<size_t>(std::max<int64_t>(1, B * K));
+    const size_t D = static_cast<size_t>(cfg.d_model);
+    const size_t R = static_cast<size_t>(std::max<int64_t>(1, cfg.n_think_steps));
+    const size_t act_bytes = (training ? R * static_cast<size_t>(cfg.n_layers) : 1ULL) * bk * D * sizeof(scalar_t) * 8ULL
+        + bk * static_cast<size_t>(cfg.d_ff) * sizeof(scalar_t) * 6ULL;
+    return align_up(weight_bytes + act_bytes + (training ? 64ULL : 16ULL) * 1024 * 1024);
+}
+
+void router_step_and_score(const BlasContext& blas, const RouterConfig& cfg,
+                           const RouterWeights& w, RouterScratch& s,
+                           const scalar_t* q_state, const scalar_t* opt_embs,
+                           int64_t B, int64_t K, bool first_step,
+                           cudaStream_t stream = nullptr);
 
 void router_forward(const BlasContext& blas, const RouterConfig& cfg,
                     const RouterWeights& w, RouterScratch& s,

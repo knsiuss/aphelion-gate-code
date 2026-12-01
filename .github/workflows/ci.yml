@@ -1,0 +1,31 @@
+name: Aphelion-Gate CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  property-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install PyTorch CPU
+        run: pip install --no-cache-dir torch --index-url https://download.pytorch.org/whl/cpu
+      - name: Build & Run C++20 CPU Property Suite (P6, P7, V-5, V-7)
+        run: |
+          g++ -O2 -std=c++20 -Wall -Wextra -Iinclude \
+            tests/test_properties_cpu.cpp \
+            src/core/calibration.cpp \
+            src/core/dataloader.cpp \
+            src/core/router_dataloader.cpp \
+            -o test_properties_cpu
+          ./test_properties_cpu
+      - name: Run Python Property & Invariant Suite (PP1-PP11)
+        run: |
+          python -m py_compile scripts/aphelion_data.py scripts/aphelion_ops.py scripts/aphelion_portable_train.py scripts/aphelion_posttrain.py tests/test_properties_python.py
+          python tests/test_properties_python.py

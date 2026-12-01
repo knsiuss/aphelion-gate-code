@@ -124,7 +124,8 @@ int main(int argc, char** argv) {
     rcfg.n_think_steps = args.think_steps;
 
     aphelion::GpuArena arena;
-    arena.init(1024ULL * 1024 * 1024); // 1 GiB arena
+    arena.init(aphelion::estimate_v0_arena_bytes(vcfg, B, T, 8, true, true) +
+               aphelion::estimate_router_arena_bytes(rcfg, B, K, true));
     aphelion::BlasContext blas;
     blas.init(arena.alloc_raw(16ULL * 1024 * 1024), 16ULL * 1024 * 1024);
 

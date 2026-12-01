@@ -110,27 +110,9 @@ private:
     std::condition_variable cv_;
 };
 
-size_t estimate_v0_arena_bytes(const aphelion::V0Config& cfg, int64_t B, int64_t T, int64_t chunk_rows) {
-    aphelion::V0Weights tmp{};
-    const size_t n_params = tmp.total_floats(cfg);
-    const size_t weight_bytes = n_params * (4ULL * sizeof(float) +
-        (aphelion::kUseLowPrec ? sizeof(aphelion::scalar_t) : 0ULL));
-    const int64_t L = cfg.n_layers, D = cfg.d_model, D_ff = cfg.d_ff;
-    const int64_t q_dim = cfg.n_q_heads * cfg.d_head, kv_dim = cfg.n_kv_heads * cfg.d_head;
-    const size_t bt = static_cast<size_t>(B * T);
-    const size_t saved_per_layer =
-        bt * static_cast<size_t>(5 * D + 2 * q_dim + 2 * kv_dim + 2 * D_ff) * sizeof(aphelion::scalar_t)
-        + bt * static_cast<size_t>(cfg.n_q_heads) * sizeof(float) * 2ULL
-        + bt * static_cast<size_t>(D) * sizeof(float);
-    const size_t ce_bytes = static_cast<size_t>(chunk_rows) * static_cast<size_t>(cfg.vocab_size)
-        * (sizeof(aphelion::scalar_t) + sizeof(float)) * 2ULL;
-    const size_t act_bytes = static_cast<size_t>(L) * saved_per_layer
-        + bt * static_cast<size_t>(D) * sizeof(float) * 8ULL
-        + ce_bytes;
-    return aphelion::align_up(weight_bytes + act_bytes + 256ULL * 1024 * 1024);
-}
+} // namespace
 
-float clip_global_grad_norm(const aphelion::V0Config& cfg, aphelion::V0Weights& w,
+int run_worker(int rank, int world_size, const CliArgs& args, void* nccl_comm_ptr,
                             aphelion::V0Grads& g, float* d_norm_sq, float max_norm,
                             cudaStream_t stream) {
     CUDA_CHECK(cudaMemsetAsync(d_norm_sq, 0, sizeof(float), stream));
@@ -190,7 +172,7 @@ int run_worker(int rank, int world_size, const CliArgs& args, void* nccl_comm_pt
     const int64_t chunk_rows = (args.chunk_rows > bt) ? bt : args.chunk_rows;
 
     aphelion::GpuArena arena;
-    arena.init(estimate_v0_arena_bytes(cfg, B, T, chunk_rows));
+    arena.init(aphelion::estimate_v0_arena_bytes(cfg, B, T, chunk_rows, true, true));
 
     size_t ws_bytes = 16ULL * 1024 * 1024;
     aphelion::BlasContext blas;

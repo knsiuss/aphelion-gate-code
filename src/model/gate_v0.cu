@@ -407,6 +407,19 @@ void v0_forward_backward(const BlasContext& blas, const V0Config& cfg,
     run_backward_layers(blas, cfg, w, g, s, input_tokens, B, T, accum_grads, stream);
 }
 
+void v0_router_prepare_inputs(const BlasContext& blas,
+                              const V0Config& vcfg, const V0Weights& vw, V0Scratch& vs,
+                              const int32_t* d_tokens,
+                              const int32_t* d_decide_pos,
+                              const int32_t* d_opt_pos,
+                              scalar_t* d_q_state,
+                              scalar_t* d_opt_embs,
+                              int64_t B, int64_t T, int64_t K,
+                              cudaStream_t stream) {
+    v0_backbone_and_gather(blas, vcfg, vw, vs, d_tokens, d_decide_pos, d_opt_pos,
+                           B, T, K, false, stream, d_q_state, d_opt_embs);
+}
+
 void v0_router_forward(const BlasContext& blas,
                        const V0Config& vcfg, const V0Weights& vw, V0Scratch& vs,
                        const RouterConfig& rcfg, const RouterWeights& rw, RouterScratch& rs,
@@ -415,11 +428,11 @@ void v0_router_forward(const BlasContext& blas,
                        const int32_t* d_opt_pos,
                        int64_t B, int64_t T, int64_t K,
                        cudaStream_t stream) {
-    // Gather directly into rs.q_norm_out [B, D] and rs.x_cur [B*K, D] (safe for ANY K and T >= 1)
-    scalar_t* q_state_buf = rs.q_norm_out;
+    // Gather directly into rs.q_state [B, D] and rs.x_cur [B*K, D] (safe for ANY K and T >= 1)
+    scalar_t* q_state_buf = rs.q_state;
     scalar_t* opt_embs_buf = rs.x_cur;
-    v0_backbone_and_gather(blas, vcfg, vw, vs, d_tokens, d_decide_pos, d_opt_pos,
-                           B, T, K, false, stream, q_state_buf, opt_embs_buf);
+    v0_router_prepare_inputs(blas, vcfg, vw, vs, d_tokens, d_decide_pos, d_opt_pos,
+                             q_state_buf, opt_embs_buf, B, T, K, stream);
     router_forward(blas, rcfg, rw, rs, q_state_buf, opt_embs_buf, B, K, stream);
 }
 

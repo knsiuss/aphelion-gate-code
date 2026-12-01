@@ -222,6 +222,44 @@ void v0_router_forward_backward(const BlasContext& blas,
                                 int64_t B, int64_t T, int64_t K,
                                 float* host_loss, cudaStream_t stream = nullptr);
 
+inline size_t estimate_v0_arena_bytes(const V0Config& cfg, int64_t B, int64_t T,
+                                      int64_t chunk_rows, bool training = true,
+                                      bool alloc_optim = true) {
+    V0Weights tmp{};
+    const size_t n_params = tmp.total_floats(cfg);
+    size_t weight_floats_mult = 1ULL;
+    if (training) weight_floats_mult += 1ULL;
+    if (alloc_optim) weight_floats_mult += 2ULL;
+    const size_t weight_bytes = n_params * (weight_floats_mult * sizeof(float) +
+        (kUseLowPrec ? sizeof(scalar_t) : 0ULL));
+    const int64_t L = cfg.n_layers, D = cfg.d_model, D_ff = cfg.d_ff;
+    const int64_t q_dim = cfg.n_q_heads * cfg.d_head, kv_dim = cfg.n_kv_heads * cfg.d_head;
+    const size_t bt = static_cast<size_t>(std::max<int64_t>(1, B * T));
+    const size_t cr = static_cast<size_t>(std::max<int64_t>(1, chunk_rows));
+    const size_t saved_per_layer = training
+        ? (bt * static_cast<size_t>(5 * D + 2 * q_dim + 2 * kv_dim + 2 * D_ff) * sizeof(scalar_t)
+           + bt * static_cast<size_t>(cfg.n_q_heads) * sizeof(float) * 2ULL
+           + bt * static_cast<size_t>(D) * sizeof(float))
+        : (bt * static_cast<size_t>(2 * D + 2 * q_dim + 2 * kv_dim + 2 * D_ff) * sizeof(scalar_t));
+    const size_t ce_bytes = cr * static_cast<size_t>(cfg.vocab_size)
+        * (sizeof(scalar_t) + sizeof(float)) * 2ULL;
+    const size_t act_bytes = (training ? static_cast<size_t>(L) : 1ULL) * saved_per_layer
+        + bt * static_cast<size_t>(D) * sizeof(float) * (training ? 8ULL : 3ULL)
+        + ce_bytes;
+    const size_t headroom = training ? (256ULL * 1024 * 1024) : (64ULL * 1024 * 1024);
+    return align_up(weight_bytes + act_bytes + headroom);
+}
+
+void v0_router_prepare_inputs(const BlasContext& blas,
+                              const V0Config& vcfg, const V0Weights& vw, V0Scratch& vs,
+                              const int32_t* d_tokens,
+                              const int32_t* d_decide_pos,
+                              const int32_t* d_opt_pos,
+                              scalar_t* d_q_state,
+                              scalar_t* d_opt_embs,
+                              int64_t B, int64_t T, int64_t K,
+                              cudaStream_t stream = nullptr);
+
 void v0_router_forward(const BlasContext& blas,
                        const V0Config& vcfg, const V0Weights& vw, V0Scratch& vs,
                        const RouterConfig& rcfg, const RouterWeights& rw, RouterScratch& rs,

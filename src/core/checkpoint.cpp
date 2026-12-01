@@ -86,8 +86,17 @@ void load_checkpoint(const std::string& path, const V0Config& cfg,
     for_each_v0_weight(cfg, w, [&](float* p, int64_t n, float) {
         read_f2d(f, p, n, stream);
     });
-    read_f2d(f, d_m, meta.n_params, stream);
-    read_f2d(f, d_v, meta.n_params, stream);
+    const long opt_bytes = static_cast<long>(meta.n_params) * static_cast<long>(sizeof(float));
+    if (d_m != nullptr) read_f2d(f, d_m, meta.n_params, stream);
+    else if (std::fseek(f, opt_bytes, SEEK_CUR) != 0) {
+        std::fclose(f);
+        throw std::runtime_error("[CKPT ERROR] Failed skipping d_m in " + path);
+    }
+    if (d_v != nullptr) read_f2d(f, d_v, meta.n_params, stream);
+    else if (std::fseek(f, opt_bytes, SEEK_CUR) != 0) {
+        std::fclose(f);
+        throw std::runtime_error("[CKPT ERROR] Failed skipping d_v in " + path);
+    }
     std::fclose(f);
 
     // Maintain master <-> compute shadow weight coherence (Invariant V-3)

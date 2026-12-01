@@ -47,6 +47,7 @@ int32_t sample_top_k(std::vector<float>& logits, int top_k, float temp, std::mt1
 int main(int argc, char** argv) {
     std::string ckpt_path;
     std::string prompt_ids_str = "1"; // default <|bos|>
+    std::string arch = "15m";
     int max_new = 64, top_k = 40;
     float temp = 0.8f;
     uint32_t seed = 42;
@@ -54,13 +55,14 @@ int main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--ckpt") == 0 && i + 1 < argc) ckpt_path = argv[++i];
         else if (std::strcmp(argv[i], "--prompt-ids") == 0 && i + 1 < argc) prompt_ids_str = argv[++i];
+        else if (std::strcmp(argv[i], "--arch") == 0 && i + 1 < argc) arch = argv[++i];
         else if (std::strcmp(argv[i], "--max-new") == 0 && i + 1 < argc) max_new = std::atoi(argv[++i]);
         else if (std::strcmp(argv[i], "--temp") == 0 && i + 1 < argc) temp = std::strtof(argv[++i], nullptr);
         else if (std::strcmp(argv[i], "--top-k") == 0 && i + 1 < argc) top_k = std::atoi(argv[++i]);
         else if (std::strcmp(argv[i], "--seed") == 0 && i + 1 < argc) seed = static_cast<uint32_t>(std::atoi(argv[++i]));
     }
     if (ckpt_path.empty()) {
-        std::fprintf(stderr, "Usage: aphelion_generate --ckpt <path> [--prompt-ids 1,2,3] [--max-new 64]\n");
+        std::fprintf(stderr, "Usage: aphelion_generate --ckpt <path> [--arch 15m|200m] [--prompt-ids 1,2,3] [--max-new 64]\n");
         return EXIT_FAILURE;
     }
 
@@ -71,12 +73,14 @@ int main(int argc, char** argv) {
         if (!item.empty()) tokens.push_back(std::atoi(item.c_str()));
     }
 
-    aphelion::V0Config cfg;
+    aphelion::V0Config cfg = (arch == "200m")
+        ? aphelion::V0Config::gatecore_200m()
+        : aphelion::V0Config::proxy_15m();
     int64_t max_t = std::min<int64_t>(cfg.max_seq_len, static_cast<int64_t>(tokens.size()) + max_new);
 
     aphelion::GpuArena arena;
-    arena.init(512ULL * 1024 * 1024);
-    size_t ws_bytes = 8ULL * 1024 * 1024;
+    arena.init(aphelion::estimate_v0_arena_bytes(cfg, 1, max_t, 1, /*training=*/false, /*alloc_optim=*/false));
+    size_t ws_bytes = 16ULL * 1024 * 1024;
     aphelion::BlasContext blas;
     blas.init(arena.alloc_raw(ws_bytes), ws_bytes);
 
@@ -84,11 +88,8 @@ int main(int argc, char** argv) {
     aphelion::V0Grads g;
     aphelion::v0_init_weights_and_grads(arena, cfg, w, g, /*alloc_grads=*/false);
 
-    int64_t n_params = static_cast<int64_t>(w.total_floats(cfg));
-    float* d_m = arena.alloc<float>({n_params}).data;
-    float* d_v = arena.alloc<float>({n_params}).data;
     aphelion::TrainStateMeta meta{};
-    aphelion::load_checkpoint(ckpt_path, cfg, w, d_m, d_v, meta);
+    aphelion::load_checkpoint(ckpt_path, cfg, w, nullptr, nullptr, meta);
 
     auto d_in = arena.alloc<int32_t>({max_t});
     aphelion::V0Scratch s;

@@ -20,8 +20,9 @@ struct InferRouterArgs {
     int64_t batch_size = 8;
     int64_t show = 5;
     float temp_override = -1.0f;
-    int64_t think_steps = 1;
+    int64_t think_steps = 0; // 0 = use checkpoint r_n_think_steps (or 1)
     float halt_threshold = 0.0f;
+    float escalate_threshold = 0.0f;
 };
 
 InferRouterArgs parse_args(int argc, char** argv) {
@@ -36,6 +37,7 @@ InferRouterArgs parse_args(int argc, char** argv) {
         else if (k == "--temp") a.temp_override = std::stof(v);
         else if (k == "--think-steps") a.think_steps = std::max<int64_t>(1, std::stoll(v));
         else if (k == "--halt-threshold") a.halt_threshold = std::stof(v);
+        else if (k == "--escalate-threshold") a.escalate_threshold = std::stof(v);
     }
     return a;
 }
@@ -77,7 +79,9 @@ int main(int argc, char** argv) {
     rcfg.d_model  = hdr.r_d_model;
     rcfg.d_ff     = hdr.r_d_ff;
     rcfg.n_heads  = hdr.r_n_heads;
-    rcfg.n_think_steps = args.think_steps;
+    rcfg.n_think_steps = (args.think_steps > 0)
+        ? args.think_steps
+        : (hdr.r_n_think_steps > 0 ? static_cast<int64_t>(hdr.r_n_think_steps) : 1);
 
     aphelion::RouterDataLoader dl;
     dl.open(args.data_path, 0, false, static_cast<uint32_t>(vcfg.vocab_size));
@@ -87,7 +91,8 @@ int main(int argc, char** argv) {
     const int64_t B = std::min(args.batch_size, N);
 
     aphelion::GpuArena arena;
-    arena.init(512ULL * 1024 * 1024);
+    arena.init(aphelion::estimate_v0_arena_bytes(vcfg, B, T, 8, /*training=*/false, /*alloc_optim=*/false) +
+               aphelion::estimate_router_arena_bytes(rcfg, B, K, /*training=*/false));
     aphelion::BlasContext blas;
     blas.init(arena.alloc_raw(16ULL * 1024 * 1024), 16ULL * 1024 * 1024);
 
@@ -128,13 +133,13 @@ int main(int argc, char** argv) {
 
         int64_t used_step = rcfg.n_think_steps;
         if (args.halt_threshold > 0.0f && rcfg.n_think_steps > 1) {
+            // V-10 fix: execute 28-layer backbone ONCE per batch; iterate only 2-layer router head
+            aphelion::v0_router_prepare_inputs(
+                blas, vcfg, vw, vs, d_tok.data, d_dec.data, d_opt.data,
+                rs.q_state, rs.x_cur, B, T, K);
             for (int64_t st = 1; st <= rcfg.n_think_steps; ++st) {
-                auto rcfg_s = rcfg;
-                rcfg_s.n_think_steps = st;
-                aphelion::v0_router_forward(
-                    blas, vcfg, vw, vs, rcfg_s, rw, rs,
-                    d_tok.data, d_dec.data, d_opt.data,
-                    B, T, K);
+                aphelion::router_step_and_score(
+                    blas, rcfg, rw, rs, rs.q_state, rs.x_cur, B, K, /*first_step=*/(st == 1));
                 CUDA_CHECK(cudaMemcpy(batch_logits.data(), rs.logits,
                                       static_cast<size_t>(B * K) * sizeof(float), cudaMemcpyDeviceToHost));
                 float min_conf = 1.0f;
@@ -193,6 +198,18 @@ int main(int argc, char** argv) {
     auto m = aphelion::eval_calibration(all_logits.data(), all_targets.data(), N, K, temp);
     std::printf("[Eval] T=%.3f | Acc=%.2f%% | NLL=%.4f | Brier=%.4f | ECE=%.4f\n",
                 m.temperature, m.accuracy * 100.0f, m.nll, m.brier_score, m.ece);
+    if (args.escalate_threshold > 0.0f && N > 0) {
+        int64_t escalated = 0;
+        for (int64_t i = 0; i < N; ++i) {
+            softmax_scaled(all_logits.data() + i * K, probs.data(), K, inv_t);
+            float mp = *std::max_element(probs.begin(), probs.end());
+            if (mp < args.escalate_threshold) ++escalated;
+        }
+        std::printf("[Cascade] escalate_threshold=%.2f | local=%.1f%% (%lld/%lld) | escalated=%.1f%%\n",
+                    args.escalate_threshold, 100.0 * static_cast<double>(N - escalated) / static_cast<double>(N),
+                    static_cast<long long>(N - escalated), static_cast<long long>(N),
+                    100.0 * static_cast<double>(escalated) / static_cast<double>(N));
+    }
 
     blas.destroy();
     return EXIT_SUCCESS;
