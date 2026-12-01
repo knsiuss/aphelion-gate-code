@@ -18,6 +18,8 @@
 
 ## Quickstart
 
+- **All-in-One Cloud / Local Notebook (Zero to Production):** [notebooks/aphelion_end2end_2026.ipynb](notebooks/aphelion_end2end_2026.ipynb) (auto-detects `T4 x2` FP16+NCCL, `A100` BF16, `TPU` `torch_xla`, or `CPU`).
+
 ```bash
 # 1. Data curation (2026 HF datasets + cross-pillar adversarial) & clean benchmark split
 python scripts/aphelion_data.py curate-hf --out raw.jsonl --max-per-pillar 2000 --pillars all --fallback-local
