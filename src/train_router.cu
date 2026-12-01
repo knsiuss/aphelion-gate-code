@@ -35,6 +35,7 @@ struct TrainRouterArgs {
     int64_t n_q_heads = 4;
     int64_t n_kv_heads = 2;
     int64_t vocab_size = 1024;
+    int64_t think_steps = 1;
 };
 
 TrainRouterArgs parse_args(int argc, char** argv) {
@@ -58,6 +59,7 @@ TrainRouterArgs parse_args(int argc, char** argv) {
         else if (k == "--d-model") a.d_model = std::stoll(v);
         else if (k == "--d-ff") a.d_ff = std::stoll(v);
         else if (k == "--vocab") a.vocab_size = std::stoll(v);
+        else if (k == "--think-steps") a.think_steps = std::max<int64_t>(1, std::stoll(v));
     }
     return a;
 }
@@ -119,6 +121,7 @@ int main(int argc, char** argv) {
     rcfg.d_model = args.d_model;
     rcfg.d_ff = args.d_ff;
     rcfg.n_heads = args.n_q_heads;
+    rcfg.n_think_steps = args.think_steps;
 
     aphelion::GpuArena arena;
     arena.init(1024ULL * 1024 * 1024); // 1 GiB arena

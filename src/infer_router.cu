@@ -20,6 +20,8 @@ struct InferRouterArgs {
     int64_t batch_size = 8;
     int64_t show = 5;
     float temp_override = -1.0f;
+    int64_t think_steps = 1;
+    float halt_threshold = 0.0f;
 };
 
 InferRouterArgs parse_args(int argc, char** argv) {
@@ -32,6 +34,8 @@ InferRouterArgs parse_args(int argc, char** argv) {
         else if (k == "--batch") a.batch_size = std::stoll(v);
         else if (k == "--show") a.show = std::stoll(v);
         else if (k == "--temp") a.temp_override = std::stof(v);
+        else if (k == "--think-steps") a.think_steps = std::max<int64_t>(1, std::stoll(v));
+        else if (k == "--halt-threshold") a.halt_threshold = std::stof(v);
     }
     return a;
 }
@@ -73,6 +77,7 @@ int main(int argc, char** argv) {
     rcfg.d_model  = hdr.r_d_model;
     rcfg.d_ff     = hdr.r_d_ff;
     rcfg.n_heads  = hdr.r_n_heads;
+    rcfg.n_think_steps = args.think_steps;
 
     aphelion::RouterDataLoader dl;
     dl.open(args.data_path, 0, false, static_cast<uint32_t>(vcfg.vocab_size));
@@ -112,18 +117,46 @@ int main(int argc, char** argv) {
     all_targets.reserve(static_cast<size_t>(N));
 
     int64_t n_batches = (N + B - 1) / B;
+    double total_think_steps = 0.0;
+    const float inv_t_halt = 1.0f / std::fmax(temp, 1e-6f);
+    std::vector<float> tmp_probs(static_cast<size_t>(K));
     for (int64_t bi = 0; bi < n_batches; ++bi) {
         dl.next_batch(B, h_tok.data(), h_dec.data(), h_opt.data(), h_tgt.data());
         CUDA_CHECK(cudaMemcpy(d_tok.data, h_tok.data(), d_tok.nbytes(), cudaMemcpyHostToDevice));
         CUDA_CHECK(cudaMemcpy(d_dec.data, h_dec.data(), d_dec.nbytes(), cudaMemcpyHostToDevice));
         CUDA_CHECK(cudaMemcpy(d_opt.data, h_opt.data(), d_opt.nbytes(), cudaMemcpyHostToDevice));
 
-        aphelion::v0_router_forward(
-            blas, vcfg, vw, vs, rcfg, rw, rs,
-            d_tok.data, d_dec.data, d_opt.data,
-            B, T, K);
-        CUDA_CHECK(cudaMemcpy(batch_logits.data(), rs.logits,
-                              static_cast<size_t>(B * K) * sizeof(float), cudaMemcpyDeviceToHost));
+        int64_t used_step = rcfg.n_think_steps;
+        if (args.halt_threshold > 0.0f && rcfg.n_think_steps > 1) {
+            for (int64_t st = 1; st <= rcfg.n_think_steps; ++st) {
+                auto rcfg_s = rcfg;
+                rcfg_s.n_think_steps = st;
+                aphelion::v0_router_forward(
+                    blas, vcfg, vw, vs, rcfg_s, rw, rs,
+                    d_tok.data, d_dec.data, d_opt.data,
+                    B, T, K);
+                CUDA_CHECK(cudaMemcpy(batch_logits.data(), rs.logits,
+                                      static_cast<size_t>(B * K) * sizeof(float), cudaMemcpyDeviceToHost));
+                float min_conf = 1.0f;
+                int64_t take_b = std::min(B, N - bi * B);
+                for (int64_t i = 0; i < take_b; ++i) {
+                    softmax_scaled(batch_logits.data() + i * K, tmp_probs.data(), K, inv_t_halt);
+                    float mp = 0.0f;
+                    for (int64_t k = 0; k < K; ++k) mp = std::fmax(mp, tmp_probs[static_cast<size_t>(k)]);
+                    min_conf = std::fmin(min_conf, mp);
+                }
+                used_step = st;
+                if (min_conf >= args.halt_threshold) break;
+            }
+        } else {
+            aphelion::v0_router_forward(
+                blas, vcfg, vw, vs, rcfg, rw, rs,
+                d_tok.data, d_dec.data, d_opt.data,
+                B, T, K);
+            CUDA_CHECK(cudaMemcpy(batch_logits.data(), rs.logits,
+                                  static_cast<size_t>(B * K) * sizeof(float), cudaMemcpyDeviceToHost));
+        }
+        total_think_steps += static_cast<double>(used_step);
 
         int64_t take = std::min(B, N - bi * B);
         for (int64_t i = 0; i < take; ++i) {
@@ -132,6 +165,11 @@ int main(int argc, char** argv) {
                 all_logits.push_back(batch_logits[static_cast<size_t>(i * K + k)]);
             }
         }
+    }
+    if (args.halt_threshold > 0.0f && n_batches > 0) {
+        std::printf("[AdaptiveCoT] avg_think_steps=%.2f / %lld (halt=%.2f)\n",
+                    total_think_steps / static_cast<double>(n_batches),
+                    static_cast<long long>(rcfg.n_think_steps), args.halt_threshold);
     }
 
     std::printf("[RouterInfer] ckpt=%s (step=%llu, T=%.3f) | data=%s (N=%lld, K=%lld)\n",

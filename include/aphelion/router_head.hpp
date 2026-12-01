@@ -14,6 +14,7 @@ struct RouterConfig {
     int64_t d_ff     = 512;
     int64_t n_heads  = 4;
     int64_t d_head   = 64;
+    int64_t n_think_steps = 1; // Recurrent latent-CoT iterations over shared router weights
     float   rms_eps  = 1e-6f;
 };
 

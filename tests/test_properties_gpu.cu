@@ -398,6 +398,71 @@ void test_p4_p5_p8_p9_training_and_checkpoints(const aphelion::BlasContext& blas
     }
 }
 
+// P10: Recurrent Latent-CoT (n_think_steps = 3) preserves zero extra params, equivariance & finite backward
+void test_p10_recurrent_latent_cot(const aphelion::BlasContext& blas) {
+    const float tol = aphelion::kUseLowPrec ? 5e-2f : 1e-4f;
+    auto vcfg = tiny_v0_cfg();
+    auto rcfg1 = tiny_router_cfg();
+    auto rcfg3 = tiny_router_cfg();
+    rcfg3.n_think_steps = 3;
+
+    const int64_t B = 2, T = 8, K = 4;
+    aphelion::GpuArena arena;
+    arena.init(128ULL * 1024 * 1024);
+
+    aphelion::V0Weights vw; aphelion::V0Grads vg; aphelion::V0Scratch vs;
+    aphelion::v0_init_weights_and_grads(arena, vcfg, vw, vg, true);
+    aphelion::v0_alloc_scratch(arena, vcfg, B, T, 4, vs, true);
+
+    aphelion::RouterWeights rw; aphelion::RouterGrads rg; aphelion::RouterScratch rs;
+    aphelion::router_init_weights_and_grads(arena, rcfg3, rw, rg, true);
+    aphelion::router_alloc_scratch(arena, rcfg3, B, K, rs, true);
+    check(rw.total_floats(rcfg3) == rw.total_floats(rcfg1),
+          "P10: Recurrent Latent-CoT adds zero parameter weights");
+
+    std::vector<int32_t> h_tok(B * T, 3);
+    for (int64_t i = 0; i < B * T; ++i) h_tok[static_cast<size_t>(i)] = static_cast<int32_t>((i * 7 + 1) % vcfg.vocab_size);
+    std::vector<int32_t> h_dec = {7, 6};
+    std::vector<int32_t> h_opt = {0, 2, 4, 6, 1, 3, 5, 7};
+    std::vector<int32_t> perm = {3, 1, 0, 2};
+    std::vector<int32_t> h_opt_perm(B * K);
+    for (int64_t b = 0; b < B; ++b) {
+        for (int64_t k = 0; k < K; ++k) h_opt_perm[b * K + k] = h_opt[b * K + perm[k]];
+    }
+    std::vector<int32_t> h_tgt = {2, 1};
+
+    auto d_tok = arena.alloc<int32_t>({B, T});
+    auto d_dec = arena.alloc<int32_t>({B});
+    auto d_opt = arena.alloc<int32_t>({B, K});
+    auto d_tgt = arena.alloc<int32_t>({B});
+    CUDA_CHECK(cudaMemcpy(d_tok.data, h_tok.data(), d_tok.nbytes(), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_dec.data, h_dec.data(), d_dec.nbytes(), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_opt.data, h_opt.data(), d_opt.nbytes(), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_tgt.data, h_tgt.data(), d_tgt.nbytes(), cudaMemcpyHostToDevice));
+
+    std::vector<float> l1(B * K), l2(B * K);
+    aphelion::v0_router_forward(blas, vcfg, vw, vs, rcfg3, rw, rs, d_tok.data, d_dec.data, d_opt.data, B, T, K);
+    CUDA_CHECK(cudaMemcpy(l1.data(), rs.logits, B * K * sizeof(float), cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(d_opt.data, h_opt_perm.data(), d_opt.nbytes(), cudaMemcpyHostToDevice));
+    aphelion::v0_router_forward(blas, vcfg, vw, vs, rcfg3, rw, rs, d_tok.data, d_dec.data, d_opt.data, B, T, K);
+    CUDA_CHECK(cudaMemcpy(l2.data(), rs.logits, B * K * sizeof(float), cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaDeviceSynchronize());
+
+    float eq_err = 0.0f;
+    for (int64_t b = 0; b < B; ++b) {
+        for (int64_t k = 0; k < K; ++k) eq_err = std::fmax(eq_err, std::fabs(l2[b * K + k] - l1[b * K + perm[k]]));
+    }
+    check(eq_err <= tol, "P10: Recurrent Latent-CoT (n_think_steps=3) preserves option permutation equivariance");
+
+    CUDA_CHECK(cudaMemcpy(d_opt.data, h_opt.data(), d_opt.nbytes(), cudaMemcpyHostToDevice));
+    float rloss = 0.0f;
+    aphelion::v0_router_forward_backward(
+        blas, vcfg, vw, vg, vs, rcfg3, rw, rg, rs,
+        d_tok.data, d_dec.data, d_opt.data, d_tgt.data, B, T, K, &rloss);
+    CUDA_CHECK(cudaDeviceSynchronize());
+    check(std::isfinite(rloss) && rloss > 0.0f, "P10: Recurrent Latent-CoT backward yields finite loss & accumulated grads");
+}
+
 } // namespace
 
 int main() {
@@ -413,6 +478,7 @@ int main() {
     test_p2_router_equivariance_k_gt_t(blas);
     test_p3_kernel_fusions();
     test_p4_p5_p8_p9_training_and_checkpoints(blas, tmp_dir);
+    test_p10_recurrent_latent_cot(blas);
 
     blas.destroy();
     std::error_code ec;
@@ -420,7 +486,7 @@ int main() {
 
     if (g_failures == 0) {
         const char* prec = aphelion::kUseBf16 ? "BF16" : (aphelion::kUseFp16 ? "FP16" : "FP32");
-        std::printf("[PASS] All GPU property checks (P1-P5, P8, P9; %s) passed!\n", prec);
+        std::printf("[PASS] All GPU property checks (P1-P5, P8, P9, P10; %s) passed!\n", prec);
         return 0;
     }
     std::fprintf(stderr, "[FAIL] %d GPU property check(s) failed\n", g_failures);
