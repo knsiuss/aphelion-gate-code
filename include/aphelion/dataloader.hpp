@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <vector>
 
 namespace aphelion {
 
@@ -27,11 +28,12 @@ public:
     BinaryShardLoader(const BinaryShardLoader&) = delete;
     BinaryShardLoader& operator=(const BinaryShardLoader&) = delete;
 
-    void open(const std::string& path);
+    void open(const std::string& path, uint32_t max_vocab = 0);
     void close();
 
     // Fills h_in [B * T] and h_tgt [B * T] with shifted uint16 -> int32 tokens.
     void next_batch(int32_t* h_in, int32_t* h_tgt, int64_t B, int64_t T);
+    void skip(uint64_t num_tokens_to_skip);
 
     void seek(uint64_t token_pos);
     uint64_t position() const { return pos_; }
@@ -42,6 +44,7 @@ private:
     int fd_ = -1;
     void* map_base_ = nullptr;
     size_t map_bytes_ = 0;
+    std::vector<uint8_t> owned_buf_;
     const uint16_t* tokens_ = nullptr;
     uint64_t num_tokens_ = 0;
     uint32_t vocab_size_ = 0;

@@ -2,6 +2,7 @@
 
 #include <cublasLt.h>
 #include <cuda_bf16.h>
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <cstddef>
 #include <cstdint>
@@ -10,12 +11,25 @@
 
 namespace aphelion {
 
+#if defined(APHELION_BF16) && defined(APHELION_FP16)
+#error "APHELION_BF16 and APHELION_FP16 are mutually exclusive"
+#endif
+
 #ifdef APHELION_BF16
 using scalar_t = __nv_bfloat16;
 constexpr bool kUseBf16 = true;
+constexpr bool kUseFp16 = false;
+constexpr bool kUseLowPrec = true;
+#elif defined(APHELION_FP16)
+using scalar_t = __half;
+constexpr bool kUseBf16 = false;
+constexpr bool kUseFp16 = true;
+constexpr bool kUseLowPrec = true;
 #else
 using scalar_t = float;
 constexpr bool kUseBf16 = false;
+constexpr bool kUseFp16 = false;
+constexpr bool kUseLowPrec = false;
 #endif
 
 constexpr size_t kAlignBytes = 256;

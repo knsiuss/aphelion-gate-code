@@ -3,14 +3,6 @@
 namespace aphelion {
 namespace {
 
-__device__ __forceinline__ float warp_reduce_sum(float val) {
-    #pragma unroll
-    for (int offset = 16; offset > 0; offset >>= 1) {
-        val += __shfl_xor_sync(0xffffffff, val, offset);
-    }
-    return val;
-}
-
 __global__ void grad_norm_sq_kernel(float* __restrict__ norm_sq,
                                     const float* __restrict__ grad,
                                     int64_t numel) {
@@ -48,6 +40,7 @@ __global__ void grad_scale_kernel(float* __restrict__ grad, int64_t numel, float
 
 void grad_norm_sq_accum(float* d_norm_sq, const float* grad, int64_t numel,
                         cudaStream_t stream) {
+    if (numel <= 0) return;
     int64_t blocks = (numel + 255) / 256;
     if (blocks > 1024) blocks = 1024;
     grad_norm_sq_kernel<<<static_cast<unsigned int>(blocks), 256, 0, stream>>>(
@@ -56,6 +49,7 @@ void grad_norm_sq_accum(float* d_norm_sq, const float* grad, int64_t numel,
 }
 
 void grad_scale(float* grad, int64_t numel, float scale, cudaStream_t stream) {
+    if (numel <= 0) return;
     unsigned int blocks = static_cast<unsigned int>((numel + 255) / 256);
     grad_scale_kernel<<<blocks, 256, 0, stream>>>(grad, numel, scale);
     CUDA_CHECK(cudaGetLastError());

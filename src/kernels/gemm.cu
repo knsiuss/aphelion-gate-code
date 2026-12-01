@@ -7,7 +7,8 @@ namespace aphelion {
 
 namespace {
 
-constexpr cudaDataType_t kDataType = kUseBf16 ? CUDA_R_16BF : CUDA_R_32F;
+constexpr cudaDataType_t kDataType =
+    kUseBf16 ? CUDA_R_16BF : (kUseFp16 ? CUDA_R_16F : CUDA_R_32F);
 
 struct GemmKey {
     int op_a;

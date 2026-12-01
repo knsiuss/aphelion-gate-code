@@ -27,7 +27,8 @@ public:
     RouterDataLoader(const RouterDataLoader&) = delete;
     RouterDataLoader& operator=(const RouterDataLoader&) = delete;
 
-    void open(const std::string& path, uint64_t seed = 42, bool shuffle = true);
+    void open(const std::string& path, uint64_t seed = 42, bool shuffle = true,
+              uint32_t max_vocab = 0);
     void close();
 
     void reset(uint64_t seed);
@@ -49,6 +50,7 @@ private:
     int fd_ = -1;
     const uint8_t* mapped_ = nullptr;
     size_t mapped_size_ = 0;
+    std::vector<uint8_t> owned_buf_;
     RouterShardHeader header_{};
     size_t sample_stride_ = 0;
 

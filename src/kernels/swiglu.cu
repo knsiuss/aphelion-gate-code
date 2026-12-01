@@ -4,25 +4,6 @@
 namespace aphelion {
 namespace {
 
-__device__ __forceinline__ float to_f32(float v) { return v; }
-
-template <typename T>
-__device__ __forceinline__ T from_f32(float v);
-
-template <>
-__device__ __forceinline__ float from_f32<float>(float v) { return v; }
-
-#ifdef APHELION_BF16
-__device__ __forceinline__ float to_f32(__nv_bfloat16 v) {
-    return __bfloat162float(v);
-}
-
-template <>
-__device__ __forceinline__ __nv_bfloat16 from_f32<__nv_bfloat16>(float v) {
-    return __float2bfloat16(v);
-}
-#endif
-
 __global__ void swiglu_forward_kernel(scalar_t* __restrict__ out,
                                       const scalar_t* __restrict__ gate,
                                       const scalar_t* __restrict__ up,

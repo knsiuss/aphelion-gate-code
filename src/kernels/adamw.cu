@@ -35,6 +35,8 @@ void adamw_step(float* param, float* m, float* v, const float* grad,
                 int64_t numel, float lr, float beta1, float beta2,
                 float eps, float weight_decay, int step,
                 cudaStream_t stream) {
+    if (numel <= 0) return;
+    if (step < 1) step = 1;
     constexpr int kBlockSize = 256;
     unsigned int grid = static_cast<unsigned int>((numel + kBlockSize - 1) / kBlockSize);
     float inv_bc1 = 1.0f / (1.0f - std::pow(beta1, step));

@@ -11,7 +11,12 @@ if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
 endif()
 
 option(APHELION_USE_BF16 "Enable native BF16 compute (requires SM >= 80)" OFF)
+option(APHELION_USE_FP16 "Enable FP16 Tensor Core compute + dynamic loss scaling (SM >= 70, e.g. T4)" OFF)
 option(APHELION_USE_NCCL "Enable multi-GPU Data Parallel via NCCL" OFF)
+
+if(APHELION_USE_BF16 AND APHELION_USE_FP16)
+    message(FATAL_ERROR "APHELION_USE_BF16 and APHELION_USE_FP16 are mutually exclusive")
+endif()
 
 find_package(CUDAToolkit REQUIRED)
 
@@ -40,24 +45,16 @@ target_link_libraries(aphelion_core PUBLIC CUDA::cudart CUDA::cublasLt)
 
 if(APHELION_USE_BF16)
     target_compile_definitions(aphelion_core PUBLIC APHELION_BF16=1)
+elseif(APHELION_USE_FP16)
+    target_compile_definitions(aphelion_core PUBLIC APHELION_FP16=1)
 endif()
 
 target_compile_options(aphelion_core PRIVATE
     $<$<COMPILE_LANGUAGE:CUDA>:-O3 --use_fast_math -lineinfo>
-    $<$<COMPILE_LANGUAGE:CXX>:-O3 -Wall -Wextra>
+    $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<NOT:$<CXX_COMPILER_ID:MSVC>>>:-O3 -Wall -Wextra>
 )
 
-if(NOT APHELION_USE_BF16)
-    add_executable(test_parity tests/test_parity.cu)
-    target_link_libraries(test_parity PRIVATE aphelion_core)
-endif()
-
-add_executable(test_determinism tests/test_determinism.cu)
-target_link_libraries(test_determinism PRIVATE aphelion_core)
-
-add_executable(test_dataloader tests/test_dataloader.cpp)
-target_link_libraries(test_dataloader PRIVATE aphelion_core)
-
+# Executables
 add_executable(aphelion_train src/train.cu)
 target_link_libraries(aphelion_train PRIVATE aphelion_core)
 if(APHELION_USE_NCCL)
@@ -71,30 +68,28 @@ if(APHELION_USE_NCCL)
     target_compile_definitions(aphelion_train PRIVATE APHELION_NCCL=1)
 endif()
 
-
 add_executable(aphelion_generate src/generate.cu)
 target_link_libraries(aphelion_generate PRIVATE aphelion_core)
-
-add_executable(test_equivariance tests/test_equivariance.cu)
-target_link_libraries(test_equivariance PRIVATE aphelion_core)
-
-add_executable(test_end2end_router tests/test_end2end_router.cu)
-target_link_libraries(test_end2end_router PRIVATE aphelion_core)
-
-add_executable(test_bf16_cast tests/test_bf16_cast.cu)
-target_link_libraries(test_bf16_cast PRIVATE aphelion_core)
-
-add_executable(test_router_dataloader tests/test_router_dataloader.cpp)
-target_link_libraries(test_router_dataloader PRIVATE aphelion_core)
-
-add_executable(test_calibration tests/test_calibration.cpp)
-target_link_libraries(test_calibration PRIVATE aphelion_core)
 
 add_executable(aphelion_train_router src/train_router.cu)
 target_link_libraries(aphelion_train_router PRIVATE aphelion_core)
 
-add_executable(test_router_checkpoint tests/test_router_checkpoint.cu)
-target_link_libraries(test_router_checkpoint PRIVATE aphelion_core)
-
 add_executable(aphelion_infer_router src/infer_router.cu)
 target_link_libraries(aphelion_infer_router PRIVATE aphelion_core)
+
+# Consolidated Property & Parity Test Suite
+add_executable(test_properties_cpu
+    tests/test_properties_cpu.cpp
+    src/core/calibration.cpp
+    src/core/dataloader.cpp
+    src/core/router_dataloader.cpp
+)
+target_include_directories(test_properties_cpu PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+
+add_executable(test_properties_gpu tests/test_properties_gpu.cu)
+target_link_libraries(test_properties_gpu PRIVATE aphelion_core)
+
+if(NOT APHELION_USE_BF16 AND NOT APHELION_USE_FP16)
+    add_executable(test_parity tests/test_parity.cu)
+    target_link_libraries(test_parity PRIVATE aphelion_core)
+endif()

@@ -1,10 +1,14 @@
 #include "aphelion/router_dataloader.hpp"
 #include <cstring>
-#include <fcntl.h>
+#include <fstream>
 #include <stdexcept>
+
+#ifndef _WIN32
+#include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#endif
 
 namespace aphelion {
 namespace {
@@ -24,8 +28,27 @@ RouterDataLoader::~RouterDataLoader() {
     close();
 }
 
-void RouterDataLoader::open(const std::string& path, uint64_t seed, bool shuffle) {
+void RouterDataLoader::open(const std::string& path, uint64_t seed, bool shuffle,
+                            uint32_t max_vocab) {
     close();
+
+#ifdef _WIN32
+    std::ifstream in(path, std::ios::binary | std::ios::ate);
+    if (!in) throw std::runtime_error("RouterDataLoader: cannot open " + path);
+    auto sz = in.tellg();
+    if (sz < static_cast<std::streampos>(sizeof(RouterShardHeader))) {
+        throw std::runtime_error("RouterDataLoader: invalid file size " + path);
+    }
+    mapped_size_ = static_cast<size_t>(sz);
+    owned_buf_.resize(mapped_size_);
+    in.seekg(0, std::ios::beg);
+    in.read(reinterpret_cast<char*>(owned_buf_.data()), static_cast<std::streamsize>(mapped_size_));
+    if (!in) {
+        close();
+        throw std::runtime_error("RouterDataLoader: read failed " + path);
+    }
+    mapped_ = owned_buf_.data();
+#else
     fd_ = ::open(path.c_str(), O_RDONLY);
     if (fd_ < 0) throw std::runtime_error("RouterDataLoader: cannot open " + path);
 
@@ -42,6 +65,7 @@ void RouterDataLoader::open(const std::string& path, uint64_t seed, bool shuffle
         throw std::runtime_error("RouterDataLoader: mmap failed " + path);
     }
     mapped_ = static_cast<const uint8_t*>(ptr);
+#endif
 
     std::memcpy(&header_, mapped_, sizeof(RouterShardHeader));
     if (header_.magic != kRouterShardMagic || header_.version != kRouterShardVersion) {
@@ -60,6 +84,40 @@ void RouterDataLoader::open(const std::string& path, uint64_t seed, bool shuffle
         throw std::runtime_error("RouterDataLoader: truncated shard " + path);
     }
 
+    // Validate all record indices & vocab bounds upfront (Invariant V-7)
+    const int32_t T = static_cast<int32_t>(header_.seq_len);
+    const int32_t K = static_cast<int32_t>(header_.n_options);
+    const uint8_t* payload = mapped_ + sizeof(RouterShardHeader);
+    for (uint64_t i = 0; i < header_.n_samples; ++i) {
+        const uint8_t* rec = payload + i * sample_stride_;
+        int32_t decide_pos = 0, target = 0;
+        std::memcpy(&decide_pos, rec, sizeof(int32_t));
+        std::memcpy(&target, rec + sizeof(int32_t), sizeof(int32_t));
+        if (decide_pos < 0 || decide_pos >= T || target < 0 || target >= K) {
+            close();
+            throw std::runtime_error("RouterDataLoader: decide_pos/target out of bounds in " + path);
+        }
+        for (int32_t k = 0; k < K; ++k) {
+            int32_t op = 0;
+            std::memcpy(&op, rec + (2 + k) * sizeof(int32_t), sizeof(int32_t));
+            if (op < 0 || op >= T) {
+                close();
+                throw std::runtime_error("RouterDataLoader: opt_pos out of bounds in " + path);
+            }
+        }
+        if (max_vocab > 0) {
+            const uint8_t* tok_ptr = rec + (2 + K) * sizeof(int32_t);
+            for (int32_t t = 0; t < T; ++t) {
+                uint16_t tok = 0;
+                std::memcpy(&tok, tok_ptr + t * sizeof(uint16_t), sizeof(uint16_t));
+                if (tok >= max_vocab) {
+                    close();
+                    throw std::runtime_error("RouterDataLoader: token ID >= max_vocab in " + path);
+                }
+            }
+        }
+    }
+
     shuffle_ = shuffle;
     base_seed_ = seed;
     order_.resize(static_cast<size_t>(header_.n_samples));
@@ -68,15 +126,19 @@ void RouterDataLoader::open(const std::string& path, uint64_t seed, bool shuffle
 }
 
 void RouterDataLoader::close() {
+#ifndef _WIN32
     if (mapped_) {
         ::munmap(const_cast<uint8_t*>(mapped_), mapped_size_);
-        mapped_ = nullptr;
-        mapped_size_ = 0;
     }
     if (fd_ >= 0) {
         ::close(fd_);
         fd_ = -1;
     }
+#endif
+    mapped_ = nullptr;
+    mapped_size_ = 0;
+    owned_buf_.clear();
+    owned_buf_.shrink_to_fit();
 }
 
 void RouterDataLoader::shuffle_indices(uint64_t seed) {

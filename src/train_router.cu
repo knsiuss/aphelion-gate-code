@@ -10,49 +10,11 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
 namespace {
-
-template <typename Fn>
-void for_each_v0_param(const aphelion::V0Config& c, aphelion::V0Weights& w,
-                       aphelion::V0Grads& g, Fn&& fn) {
-    int64_t L = c.n_layers, D = c.d_model, D_ff = c.d_ff;
-    int64_t q_dim = c.n_q_heads * c.d_head, kv_dim = c.n_kv_heads * c.d_head;
-    fn(w.tok_emb, g.tok_emb, c.vocab_size * D);
-    fn(w.final_norm, g.final_norm, D);
-    fn(w.attn_norm, g.attn_norm, L * D);
-    fn(w.wq, g.wq, L * q_dim * D);
-    fn(w.wk, g.wk, L * kv_dim * D);
-    fn(w.wv, g.wv, L * kv_dim * D);
-    fn(w.wo, g.wo, L * D * q_dim);
-    fn(w.q_norm, g.q_norm, L * c.d_head);
-    fn(w.k_norm, g.k_norm, L * c.d_head);
-    fn(w.ffn_norm, g.ffn_norm, L * D);
-    fn(w.w_gate, g.w_gate, L * D_ff * D);
-    fn(w.w_up, g.w_up, L * D_ff * D);
-    fn(w.w_down, g.w_down, L * D * D_ff);
-}
-
-template <typename Fn>
-void for_each_router_param(const aphelion::RouterConfig& c, aphelion::RouterWeights& w,
-                           aphelion::RouterGrads& g, Fn&& fn) {
-    int64_t L = c.n_layers, D = c.d_model, D_ff = c.d_ff;
-    fn(w.attn_norm, g.attn_norm, L * D);
-    fn(w.wq, g.wq, L * D * D);
-    fn(w.wk, g.wk, L * D * D);
-    fn(w.wv, g.wv, L * D * D);
-    fn(w.wo, g.wo, L * D * D);
-    fn(w.ffn_norm, g.ffn_norm, L * D);
-    fn(w.w_gate, g.w_gate, L * D_ff * D);
-    fn(w.w_up, g.w_up, L * D_ff * D);
-    fn(w.w_down, g.w_down, L * D * D_ff);
-    fn(w.ptr_q_norm, g.ptr_q_norm, D);
-    fn(w.ptr_k_norm, g.ptr_k_norm, D);
-    fn(w.w_ptr_q, g.w_ptr_q, D * D);
-    fn(w.w_ptr_k, g.w_ptr_k, D * D);
-}
 
 struct TrainRouterArgs {
     std::string train_path;
@@ -100,6 +62,34 @@ TrainRouterArgs parse_args(int argc, char** argv) {
     return a;
 }
 
+// The gather/scatter kernels index positions raw, so a bad shard corrupts GPU
+// memory instead of failing. Check on the host before anything is launched.
+void validate_batch(const std::vector<int32_t>& decide_pos,
+                    const std::vector<int32_t>& opt_pos,
+                    const std::vector<int32_t>& targets,
+                    int64_t B, int64_t K, int64_t T) {
+    for (int64_t b = 0; b < B; ++b) {
+        if (decide_pos[b] < 0 || decide_pos[b] >= T) {
+            throw std::runtime_error("router batch: decide_pos " +
+                                     std::to_string(decide_pos[b]) + " outside [0," +
+                                     std::to_string(T) + ") at row " + std::to_string(b));
+        }
+        if (targets[b] < 0 || targets[b] >= K) {
+            throw std::runtime_error("router batch: target " +
+                                     std::to_string(targets[b]) + " outside [0," +
+                                     std::to_string(K) + ") at row " + std::to_string(b));
+        }
+        for (int64_t k = 0; k < K; ++k) {
+            int32_t pos = opt_pos[b * K + k];
+            if (pos < 0 || pos >= T) {
+                throw std::runtime_error("router batch: opt_pos " + std::to_string(pos) +
+                                         " outside [0," + std::to_string(T) + ") at row " +
+                                         std::to_string(b) + " option " + std::to_string(k));
+            }
+        }
+    }
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -110,7 +100,7 @@ int main(int argc, char** argv) {
     }
 
     aphelion::RouterDataLoader train_dl;
-    train_dl.open(args.train_path, args.seed, true);
+    train_dl.open(args.train_path, args.seed, true, static_cast<uint32_t>(args.vocab_size));
     const int64_t T = train_dl.seq_len();
     const int64_t K = train_dl.n_options();
     const int64_t B = args.batch_size;
@@ -182,14 +172,16 @@ int main(int argc, char** argv) {
 
     std::vector<int32_t> h_tok(B * T), h_dec(B), h_opt(B * K), h_tgt(B);
 
-    std::printf("[RouterSFT] train=%s (N=%llu, T=%lld, K=%lld) | B=%lld steps=%lld | bf16=%d\n",
+    std::printf("[RouterSFT] train=%s (N=%llu, T=%lld, K=%lld) | B=%lld steps=%lld | low_prec=%d\n",
                 args.train_path.c_str(), static_cast<unsigned long long>(train_dl.n_samples()),
                 static_cast<long long>(T), static_cast<long long>(K),
                 static_cast<long long>(B), static_cast<long long>(args.steps),
-                aphelion::kUseBf16 ? 1 : 0);
+                aphelion::kUseLowPrec ? 1 : 0);
+    std::fflush(stdout);
 
     for (int64_t step = 1; step <= args.steps; ++step) {
         train_dl.next_batch(B, h_tok.data(), h_dec.data(), h_opt.data(), h_tgt.data());
+        validate_batch(h_dec, h_opt, h_tgt, B, K, T);
         CUDA_CHECK(cudaMemcpy(d_tok.data, h_tok.data(), d_tok.nbytes(), cudaMemcpyHostToDevice));
         CUDA_CHECK(cudaMemcpy(d_dec.data, h_dec.data(), d_dec.nbytes(), cudaMemcpyHostToDevice));
         CUDA_CHECK(cudaMemcpy(d_opt.data, h_opt.data(), d_opt.nbytes(), cudaMemcpyHostToDevice));
@@ -203,12 +195,12 @@ int main(int argc, char** argv) {
         CUDA_CHECK(cudaDeviceSynchronize());
 
         float *mp = vm, *vp = vv;
-        for_each_v0_param(vcfg, vw, vg, [&](float* p, float* gr, int64_t n) {
+        aphelion::for_each_v0_param(vcfg, vw, vg, [&](float* p, float* gr, int64_t n, float) {
             aphelion::adamw_step(p, mp, vp, gr, n, args.backbone_lr, 0.9f, 0.999f, 1e-8f, args.weight_decay, static_cast<int>(step));
             mp += n; vp += n;
         });
         mp = rm; vp = rv;
-        for_each_router_param(rcfg, rw, rg, [&](float* p, float* gr, int64_t n) {
+        aphelion::for_each_router_param(rcfg, rw, rg, [&](float* p, float* gr, int64_t n) {
             aphelion::adamw_step(p, mp, vp, gr, n, args.lr, 0.9f, 0.999f, 1e-8f, args.weight_decay, static_cast<int>(step));
             mp += n; vp += n;
         });
@@ -219,12 +211,13 @@ int main(int argc, char** argv) {
         if (step == 1 || step % args.log_every == 0 || step == args.steps) {
             std::printf("step %4lld/%lld | train_loss=%.4f\n",
                         static_cast<long long>(step), static_cast<long long>(args.steps), loss);
+            std::fflush(stdout);
         }
     }
 
     if (!args.val_path.empty()) {
         aphelion::RouterDataLoader val_dl;
-        val_dl.open(args.val_path, args.seed, false);
+        val_dl.open(args.val_path, args.seed, false, static_cast<uint32_t>(vcfg.vocab_size));
         int64_t val_n = static_cast<int64_t>(val_dl.n_samples());
         int64_t n_batches = (val_n + B - 1) / B;
 

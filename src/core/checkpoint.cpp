@@ -1,6 +1,7 @@
 #include "aphelion/checkpoint.hpp"
 #include <cstdio>
 #include <cstdlib>
+#include <stdexcept>
 #include <vector>
 
 namespace aphelion {
@@ -10,15 +11,13 @@ constexpr int32_t kCkptMagic = 0x4150434B; // "APCK"
 
 void write_all(FILE* f, const void* src, size_t bytes) {
     if (std::fwrite(src, 1, bytes, f) != bytes) {
-        std::fprintf(stderr, "[CKPT ERROR] Failed writing checkpoint bytes\n");
-        std::exit(EXIT_FAILURE);
+        throw std::runtime_error("[CKPT ERROR] Failed writing checkpoint bytes");
     }
 }
 
 void read_all(FILE* f, void* dst, size_t bytes) {
     if (std::fread(dst, 1, bytes, f) != bytes) {
-        std::fprintf(stderr, "[CKPT ERROR] Failed reading checkpoint bytes\n");
-        std::exit(EXIT_FAILURE);
+        throw std::runtime_error("[CKPT ERROR] Failed reading checkpoint bytes");
     }
 }
 
@@ -44,35 +43,19 @@ void save_checkpoint(const std::string& path, const V0Config& cfg,
                      const V0Weights& w, const float* d_m, const float* d_v,
                      const TrainStateMeta& meta, cudaStream_t stream) {
     FILE* f = std::fopen(path.c_str(), "wb");
-    if (!f) {
-        std::fprintf(stderr, "[CKPT ERROR] Cannot open %s for writing\n", path.c_str());
-        std::exit(EXIT_FAILURE);
-    }
+    if (!f) throw std::runtime_error("[CKPT ERROR] Cannot open " + path + " for writing");
 
-    int64_t L = cfg.n_layers, D = cfg.d_model, D_ff = cfg.d_ff;
-    int64_t q_dim = cfg.n_q_heads * cfg.d_head;
-    int64_t kv_dim = cfg.n_kv_heads * cfg.d_head;
-    int64_t vd = cfg.vocab_size * D;
+    TrainStateMeta out_meta = meta;
+    out_meta.n_params = static_cast<int64_t>(w.total_floats(cfg));
 
     write_all(f, &kCkptMagic, sizeof(kCkptMagic));
-    write_all(f, &meta, sizeof(meta));
+    write_all(f, &out_meta, sizeof(out_meta));
 
-    write_d2f(f, w.tok_emb, vd, stream);
-    write_d2f(f, w.final_norm, D, stream);
-    write_d2f(f, w.attn_norm, L * D, stream);
-    write_d2f(f, w.wq, L * q_dim * D, stream);
-    write_d2f(f, w.wk, L * kv_dim * D, stream);
-    write_d2f(f, w.wv, L * kv_dim * D, stream);
-    write_d2f(f, w.wo, L * D * q_dim, stream);
-    write_d2f(f, w.q_norm, L * cfg.d_head, stream);
-    write_d2f(f, w.k_norm, L * cfg.d_head, stream);
-    write_d2f(f, w.ffn_norm, L * D, stream);
-    write_d2f(f, w.w_gate, L * D_ff * D, stream);
-    write_d2f(f, w.w_up, L * D_ff * D, stream);
-    write_d2f(f, w.w_down, L * D * D_ff, stream);
-
-    write_d2f(f, d_m, meta.n_params, stream);
-    write_d2f(f, d_v, meta.n_params, stream);
+    for_each_v0_weight(cfg, w, [&](const float* p, int64_t n, float) {
+        write_d2f(f, p, n, stream);
+    });
+    write_d2f(f, d_m, out_meta.n_params, stream);
+    write_d2f(f, d_v, out_meta.n_params, stream);
 
     std::fclose(f);
 }
@@ -81,45 +64,34 @@ void load_checkpoint(const std::string& path, const V0Config& cfg,
                      V0Weights& w, float* d_m, float* d_v,
                      TrainStateMeta& meta, cudaStream_t stream) {
     FILE* f = std::fopen(path.c_str(), "rb");
-    if (!f) {
-        std::fprintf(stderr, "[CKPT ERROR] Cannot open %s for reading\n", path.c_str());
-        std::exit(EXIT_FAILURE);
-    }
+    if (!f) throw std::runtime_error("[CKPT ERROR] Cannot open " + path + " for reading");
 
     int32_t magic = 0;
     read_all(f, &magic, sizeof(magic));
     if (magic != kCkptMagic) {
-        std::fprintf(stderr, "[CKPT ERROR] Bad checkpoint magic: 0x%x\n", magic);
-        std::exit(EXIT_FAILURE);
+        std::fclose(f);
+        throw std::runtime_error("[CKPT ERROR] Bad checkpoint magic in " + path);
     }
 
     TrainStateMeta file_meta{};
     read_all(f, &file_meta, sizeof(file_meta));
+
+    int64_t expected_params = static_cast<int64_t>(w.total_floats(cfg));
+    if (file_meta.n_params != expected_params) {
+        std::fclose(f);
+        throw std::runtime_error("[CKPT ERROR] Parameter count mismatch in " + path);
+    }
     meta = file_meta;
 
-    int64_t L = cfg.n_layers, D = cfg.d_model, D_ff = cfg.d_ff;
-    int64_t q_dim = cfg.n_q_heads * cfg.d_head;
-    int64_t kv_dim = cfg.n_kv_heads * cfg.d_head;
-    int64_t vd = cfg.vocab_size * D;
-
-    read_f2d(f, w.tok_emb, vd, stream);
-    read_f2d(f, w.final_norm, D, stream);
-    read_f2d(f, w.attn_norm, L * D, stream);
-    read_f2d(f, w.wq, L * q_dim * D, stream);
-    read_f2d(f, w.wk, L * kv_dim * D, stream);
-    read_f2d(f, w.wv, L * kv_dim * D, stream);
-    read_f2d(f, w.wo, L * D * q_dim, stream);
-    read_f2d(f, w.q_norm, L * cfg.d_head, stream);
-    read_f2d(f, w.k_norm, L * cfg.d_head, stream);
-    read_f2d(f, w.ffn_norm, L * D, stream);
-    read_f2d(f, w.w_gate, L * D_ff * D, stream);
-    read_f2d(f, w.w_up, L * D_ff * D, stream);
-    read_f2d(f, w.w_down, L * D * D_ff, stream);
-
+    for_each_v0_weight(cfg, w, [&](float* p, int64_t n, float) {
+        read_f2d(f, p, n, stream);
+    });
     read_f2d(f, d_m, meta.n_params, stream);
     read_f2d(f, d_v, meta.n_params, stream);
-
     std::fclose(f);
+
+    // Maintain master <-> compute shadow weight coherence (Invariant V-3)
+    v0_sync_compute_weights(cfg, w, stream);
 }
 
 } // namespace aphelion

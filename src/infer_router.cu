@@ -75,24 +75,24 @@ int main(int argc, char** argv) {
     rcfg.n_heads  = hdr.r_n_heads;
 
     aphelion::RouterDataLoader dl;
-    dl.open(args.data_path, 0, false);
+    dl.open(args.data_path, 0, false, static_cast<uint32_t>(vcfg.vocab_size));
     const int64_t N = static_cast<int64_t>(dl.n_samples());
     const int64_t T = dl.seq_len();
     const int64_t K = dl.n_options();
     const int64_t B = std::min(args.batch_size, N);
 
     aphelion::GpuArena arena;
-    arena.init(1024ULL * 1024 * 1024);
+    arena.init(512ULL * 1024 * 1024);
     aphelion::BlasContext blas;
     blas.init(arena.alloc_raw(16ULL * 1024 * 1024), 16ULL * 1024 * 1024);
 
     aphelion::V0Weights vw; aphelion::V0Grads vg; aphelion::V0Scratch vs;
-    aphelion::v0_init_weights_and_grads(arena, vcfg, vw, vg);
-    aphelion::v0_alloc_scratch(arena, vcfg, B, T, 8, vs);
+    aphelion::v0_init_weights_and_grads(arena, vcfg, vw, vg, /*alloc_grads=*/false);
+    aphelion::v0_alloc_scratch(arena, vcfg, B, T, 8, vs, /*training=*/false);
 
     aphelion::RouterWeights rw; aphelion::RouterGrads rg; aphelion::RouterScratch rs;
-    aphelion::router_init_weights_and_grads(arena, rcfg, rw, rg);
-    aphelion::router_alloc_scratch(arena, rcfg, B, K, rs);
+    aphelion::router_init_weights_and_grads(arena, rcfg, rw, rg, /*alloc_grads=*/false);
+    aphelion::router_alloc_scratch(arena, rcfg, B, K, rs, /*training=*/false);
 
     float ckpt_temp = 1.0f;
     uint64_t ckpt_step = 0;

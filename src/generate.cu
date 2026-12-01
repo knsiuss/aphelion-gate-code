@@ -82,18 +82,17 @@ int main(int argc, char** argv) {
 
     aphelion::V0Weights w;
     aphelion::V0Grads g;
-    aphelion::v0_init_weights_and_grads(arena, cfg, w, g);
+    aphelion::v0_init_weights_and_grads(arena, cfg, w, g, /*alloc_grads=*/false);
 
     int64_t n_params = static_cast<int64_t>(w.total_floats(cfg));
     float* d_m = arena.alloc<float>({n_params}).data;
     float* d_v = arena.alloc<float>({n_params}).data;
     aphelion::TrainStateMeta meta{};
     aphelion::load_checkpoint(ckpt_path, cfg, w, d_m, d_v, meta);
-    aphelion::v0_sync_compute_weights(cfg, w);
 
     auto d_in = arena.alloc<int32_t>({max_t});
     aphelion::V0Scratch s;
-    aphelion::v0_alloc_scratch(arena, cfg, 1, max_t, 1, s);
+    aphelion::v0_alloc_scratch(arena, cfg, 1, max_t, 1, s, /*training=*/false);
 
     std::vector<float> logits(cfg.vocab_size);
     std::mt19937 rng(seed);

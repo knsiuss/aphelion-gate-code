@@ -75,21 +75,10 @@ struct V0Weights {
     float* w_up = nullptr;
     float* w_down = nullptr;
 
-    // Compute view of the master weights: typed aliases in FP32, dedicated
-    // BF16 shadows that need a v0_sync_compute_weights() after every update.
     V0ComputeWeights cw;
 
     size_t total_floats(const V0Config& cfg) const;
 };
-
-void v0_alloc_compute_weights(GpuArena& arena, const V0Config& cfg,
-                              const V0Weights& master, V0ComputeWeights& cw);
-
-void v0_sync_compute_weights(const V0Config& cfg, const V0Weights& master,
-                             V0ComputeWeights& cw, cudaStream_t stream = nullptr);
-
-void v0_sync_compute_weights(const V0Config& cfg, V0Weights& master,
-                             cudaStream_t stream = nullptr);
 
 struct V0Grads {
     float* tok_emb = nullptr;
@@ -109,6 +98,53 @@ struct V0Grads {
     void zero(const V0Config& cfg, cudaStream_t stream = nullptr);
 };
 
+template <typename W, typename Fn>
+inline void for_each_v0_weight(const V0Config& cfg, W& w, Fn&& fn) {
+    int64_t L = cfg.n_layers, D = cfg.d_model, D_ff = cfg.d_ff;
+    int64_t qd = cfg.n_q_heads * cfg.d_head, kvd = cfg.n_kv_heads * cfg.d_head;
+    fn(w.tok_emb, cfg.vocab_size * D, 0.0f);
+    fn(w.final_norm, D, 0.0f);
+    fn(w.attn_norm, L * D, 0.0f);
+    fn(w.wq, L * qd * D, 0.01f);
+    fn(w.wk, L * kvd * D, 0.01f);
+    fn(w.wv, L * kvd * D, 0.01f);
+    fn(w.wo, L * D * qd, 0.01f);
+    fn(w.q_norm, L * cfg.d_head, 0.0f);
+    fn(w.k_norm, L * cfg.d_head, 0.0f);
+    fn(w.ffn_norm, L * D, 0.0f);
+    fn(w.w_gate, L * D_ff * D, 0.01f);
+    fn(w.w_up, L * D_ff * D, 0.01f);
+    fn(w.w_down, L * D * D_ff, 0.01f);
+}
+
+template <typename Fn>
+inline void for_each_v0_param(const V0Config& cfg, V0Weights& w, V0Grads& g, Fn&& fn) {
+    int64_t L = cfg.n_layers, D = cfg.d_model, D_ff = cfg.d_ff;
+    int64_t qd = cfg.n_q_heads * cfg.d_head, kvd = cfg.n_kv_heads * cfg.d_head;
+    fn(w.tok_emb, g.tok_emb, cfg.vocab_size * D, 0.0f);
+    fn(w.final_norm, g.final_norm, D, 0.0f);
+    fn(w.attn_norm, g.attn_norm, L * D, 0.0f);
+    fn(w.wq, g.wq, L * qd * D, 0.01f);
+    fn(w.wk, g.wk, L * kvd * D, 0.01f);
+    fn(w.wv, g.wv, L * kvd * D, 0.01f);
+    fn(w.wo, g.wo, L * D * qd, 0.01f);
+    fn(w.q_norm, g.q_norm, L * cfg.d_head, 0.0f);
+    fn(w.k_norm, g.k_norm, L * cfg.d_head, 0.0f);
+    fn(w.ffn_norm, g.ffn_norm, L * D, 0.0f);
+    fn(w.w_gate, g.w_gate, L * D_ff * D, 0.01f);
+    fn(w.w_up, g.w_up, L * D_ff * D, 0.01f);
+    fn(w.w_down, g.w_down, L * D * D_ff, 0.01f);
+}
+
+void v0_alloc_compute_weights(GpuArena& arena, const V0Config& cfg,
+                              const V0Weights& master, V0ComputeWeights& cw);
+
+void v0_sync_compute_weights(const V0Config& cfg, const V0Weights& master,
+                             V0ComputeWeights& cw, cudaStream_t stream = nullptr);
+
+void v0_sync_compute_weights(const V0Config& cfg, V0Weights& master,
+                             cudaStream_t stream = nullptr);
+
 struct V0Scratch {
     scalar_t* x_cur = nullptr;
     scalar_t* x_next = nullptr;
@@ -121,6 +157,8 @@ struct V0Scratch {
     scalar_t* k_rot = nullptr;
     float* rstd_q = nullptr;
     float* rstd_k = nullptr;
+    float* rope_cos = nullptr;
+    float* rope_sin = nullptr;
     scalar_t* attn_out = nullptr;
     float* lse = nullptr;
     scalar_t* proj_out = nullptr;
@@ -129,13 +167,7 @@ struct V0Scratch {
     scalar_t* swiglu_out = nullptr;
 
     scalar_t* saved_attn_in = nullptr;
-    scalar_t* saved_q_rot = nullptr;
-    scalar_t* saved_k_rot = nullptr;
-    scalar_t* saved_v = nullptr;
-    scalar_t* saved_attn_out = nullptr;
     scalar_t* saved_ffn_in = nullptr;
-    scalar_t* saved_gate = nullptr;
-    scalar_t* saved_up = nullptr;
 
     scalar_t* d_x = nullptr;
     scalar_t* d_norm = nullptr;
@@ -150,17 +182,17 @@ struct V0Scratch {
     scalar_t* d_swiglu = nullptr;
     float* delta_buf = nullptr;
     scalar_t* ce_logits = nullptr;
-    float* d_w_emb_tmp = nullptr;
-    float* d_w_emb_acc = nullptr;
-    float* logits_f32 = nullptr; // staging for the host logits copy, f32 in every build
+    float* logits_f32 = nullptr;
     float* loss_val = nullptr;
 };
 
 void v0_init_weights_and_grads(GpuArena& arena, const V0Config& cfg,
-                               V0Weights& w, V0Grads& g);
+                               V0Weights& w, V0Grads& g,
+                               bool alloc_grads = true);
 
 void v0_alloc_scratch(GpuArena& arena, const V0Config& cfg, int64_t B, int64_t T,
-                      int64_t chunk_rows, V0Scratch& s);
+                      int64_t chunk_rows, V0Scratch& s,
+                      bool training = true);
 
 void v0_forward_loss(const BlasContext& blas, const V0Config& cfg,
                      const V0Weights& w, V0Scratch& s,
@@ -178,7 +210,8 @@ void v0_forward_backward(const BlasContext& blas, const V0Config& cfg,
                          const int32_t* input_tokens, const int32_t* target_tokens,
                          int64_t B, int64_t T, int64_t chunk_rows,
                          float* host_loss, cudaStream_t stream = nullptr,
-                         bool accum_grads = false);
+                         bool accum_grads = false,
+                         float loss_scale = 1.0f);
 
 void v0_router_forward_backward(const BlasContext& blas,
                                 const V0Config& vcfg, const V0Weights& vw, V0Grads& vg, V0Scratch& vs,

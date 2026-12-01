@@ -48,18 +48,10 @@ struct RouterWeights {
     float* w_ptr_q = nullptr;
     float* w_ptr_k = nullptr;
 
-    // Compute view of the master weights: typed aliases in FP32, dedicated
-    // BF16 shadows that need a router_sync_compute_weights() after every update.
     RouterComputeWeights cw;
 
     size_t total_floats(const RouterConfig& cfg) const;
 };
-
-void router_alloc_compute_weights(GpuArena& arena, const RouterConfig& cfg,
-                                  const RouterWeights& master, RouterComputeWeights& cw);
-
-void router_sync_compute_weights(const RouterConfig& cfg, const RouterWeights& master,
-                                 RouterComputeWeights& cw, cudaStream_t stream = nullptr);
 
 struct RouterGrads {
     float* attn_norm = nullptr;
@@ -78,6 +70,48 @@ struct RouterGrads {
 
     void zero(const RouterConfig& cfg, cudaStream_t stream = nullptr);
 };
+
+template <typename W, typename Fn>
+inline void for_each_router_weight(const RouterConfig& cfg, W& w, Fn&& fn) {
+    int64_t L = cfg.n_layers, D = cfg.d_model, D_ff = cfg.d_ff;
+    fn(w.attn_norm, L * D);
+    fn(w.wq, L * D * D);
+    fn(w.wk, L * D * D);
+    fn(w.wv, L * D * D);
+    fn(w.wo, L * D * D);
+    fn(w.ffn_norm, L * D);
+    fn(w.w_gate, L * D_ff * D);
+    fn(w.w_up, L * D_ff * D);
+    fn(w.w_down, L * D * D_ff);
+    fn(w.ptr_q_norm, D);
+    fn(w.ptr_k_norm, D);
+    fn(w.w_ptr_q, D * D);
+    fn(w.w_ptr_k, D * D);
+}
+
+template <typename Fn>
+inline void for_each_router_param(const RouterConfig& cfg, RouterWeights& w, RouterGrads& g, Fn&& fn) {
+    int64_t L = cfg.n_layers, D = cfg.d_model, D_ff = cfg.d_ff;
+    fn(w.attn_norm, g.attn_norm, L * D);
+    fn(w.wq, g.wq, L * D * D);
+    fn(w.wk, g.wk, L * D * D);
+    fn(w.wv, g.wv, L * D * D);
+    fn(w.wo, g.wo, L * D * D);
+    fn(w.ffn_norm, g.ffn_norm, L * D);
+    fn(w.w_gate, g.w_gate, L * D_ff * D);
+    fn(w.w_up, g.w_up, L * D_ff * D);
+    fn(w.w_down, g.w_down, L * D * D_ff);
+    fn(w.ptr_q_norm, g.ptr_q_norm, D);
+    fn(w.ptr_k_norm, g.ptr_k_norm, D);
+    fn(w.w_ptr_q, g.w_ptr_q, D * D);
+    fn(w.w_ptr_k, g.w_ptr_k, D * D);
+}
+
+void router_alloc_compute_weights(GpuArena& arena, const RouterConfig& cfg,
+                                  const RouterWeights& master, RouterComputeWeights& cw);
+
+void router_sync_compute_weights(const RouterConfig& cfg, const RouterWeights& master,
+                                 RouterComputeWeights& cw, cudaStream_t stream = nullptr);
 
 struct RouterScratch {
     scalar_t* x_cur = nullptr;
@@ -122,10 +156,12 @@ struct RouterScratch {
 };
 
 void router_init_weights_and_grads(GpuArena& arena, const RouterConfig& cfg,
-                                   RouterWeights& w, RouterGrads& g);
+                                   RouterWeights& w, RouterGrads& g,
+                                   bool alloc_grads = true);
 
 void router_alloc_scratch(GpuArena& arena, const RouterConfig& cfg,
-                          int64_t B, int64_t K, RouterScratch& s);
+                          int64_t B, int64_t K, RouterScratch& s,
+                          bool training = true);
 
 void router_forward(const BlasContext& blas, const RouterConfig& cfg,
                     const RouterWeights& w, RouterScratch& s,

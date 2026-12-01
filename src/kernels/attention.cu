@@ -1,37 +1,20 @@
 #include "aphelion/kernels.hpp"
 #include <cfloat>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 
 namespace aphelion {
 namespace {
 
 constexpr int kMaxElemsPerLane = 4; // Supports head dim D up to 128
 
-__device__ __forceinline__ float to_f32(float v) { return v; }
-
-template <typename T>
-__device__ __forceinline__ T from_f32(float v);
-
-template <>
-__device__ __forceinline__ float from_f32<float>(float v) { return v; }
-
-#ifdef APHELION_BF16
-__device__ __forceinline__ float to_f32(__nv_bfloat16 v) {
-    return __bfloat162float(v);
-}
-
-template <>
-__device__ __forceinline__ __nv_bfloat16 from_f32<__nv_bfloat16>(float v) {
-    return __float2bfloat16(v);
-}
-#endif
-
-__device__ __forceinline__ float warp_reduce_sum(float val) {
-    #pragma unroll
-    for (int offset = 16; offset > 0; offset >>= 1) {
-        val += __shfl_xor_sync(0xffffffff, val, offset);
+void check_attn_dim(int64_t D) {
+    if (D <= 0 || D > 128 || (D & 1) != 0) {
+        std::fprintf(stderr, "[ATTN ERROR] Unsupported head_dim=%lld (must be even and <= 128)\n",
+                     static_cast<long long>(D));
+        std::exit(EXIT_FAILURE);
     }
-    return val;
 }
 
 __device__ __forceinline__ void get_kv_bounds(int64_t t, int64_t T,
@@ -248,6 +231,7 @@ void attention_forward(scalar_t* out, float* lse, const scalar_t* q,
                        const scalar_t* k, const scalar_t* v, int64_t B, int64_t T,
                        int64_t H_q, int64_t H_kv, int64_t D, int64_t prefix_len,
                        int64_t window_size, cudaStream_t stream) {
+    check_attn_dim(D);
     dim3 grid(static_cast<unsigned int>(T), static_cast<unsigned int>(B * H_q));
     attention_forward_kernel<<<grid, 32, 0, stream>>>(
         out, lse, q, k, v, T, H_q, H_kv, D, prefix_len, window_size);
@@ -260,6 +244,7 @@ void attention_backward(scalar_t* dq, scalar_t* dk, scalar_t* dv, float* delta_b
                         int64_t B, int64_t T, int64_t H_q, int64_t H_kv, int64_t D,
                         int64_t prefix_len, int64_t window_size,
                         cudaStream_t stream) {
+    check_attn_dim(D);
     dim3 grid_q(static_cast<unsigned int>(T), static_cast<unsigned int>(B * H_q));
     attention_bwd_dq_kernel<<<grid_q, 32, 0, stream>>>(
         dq, delta_buf, dout, out, q, k, v, lse, T, H_q, H_kv, D, prefix_len, window_size);
